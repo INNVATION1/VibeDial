@@ -1,0 +1,21 @@
+# Build artifacts
+VibeDial.app/
+AU05Antigravity.app/
+.build/
+build/
+dist/
+
+# Demo video build caches, generated audio & node_modules
+demo-video/node_modules/
+demo-video/out/
+demo-video/public/audio/
+
+# Personal hardware backups (contain device serial numbers — never commit!)
+backup_*.json
+*backup*.json
+
+# Local logs & macOS metadata
+*.log
+.DS_Store
+__pycache__/
+*.pyc

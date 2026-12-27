@@ -1,0 +1,61 @@
+{
+  "fps": 30,
+  "totalFrames": 2305,
+  "voice": "en-US-AndrewNeural",
+  "scenes": [
+    {
+      "id": "scene1_hook",
+      "en": "Stop locking your desk dial to a handful of static shortcuts. Meet VibeDial — an open-source, fully programmable 120Hz spatial controller for AI coding.",
+      "zh": "别再把桌面旋钮锁死在几个固定快捷键里。欢迎来到 VibeDial——开源、完全可编排的 120Hz AI 编程空间控制器。",
+      "audioFile": "audio/scene1_hook.mp3",
+      "audioDurationSec": 10.128,
+      "startFrame": 8,
+      "durationFrames": 321
+    },
+    {
+      "id": "scene2_spatial",
+      "en": "Unlike generic macro pads, VibeDial understands your IDE's live UI structure. Glide a 120Hz spring ring across nested model menus, surf offscreen sessions, or scroll chat history with trackpad-grade inertia.",
+      "zh": "不同于普通改键器，VibeDial 直接读懂 AI 编程客户端的界面结构：120Hz 弹簧光环直达多级模型菜单、自动翻滚全部会话，还能以触控板级惯性浏览上下文。",
+      "audioFile": "audio/scene2_spatial.mp3",
+      "audioDurationSec": 13.488,
+      "startFrame": 329,
+      "durationFrames": 425
+    },
+    {
+      "id": "scene3_profiles",
+      "en": "Best of all, nothing is hardcoded. In native SwiftUI, map every button's short press, long press, hold threshold, dial feel, and ring color — then save unlimited profiles and switch workflows in one click.",
+      "zh": "最重要的是，一切皆可自由编排。在原生 SwiftUI 面板里自定义每颗按键的短按、长按、阈值、滚轮手感与光环配色，保存多套场景方案一键切换。",
+      "audioFile": "audio/scene3_profiles.mp3",
+      "audioDurationSec": 12.888,
+      "startFrame": 754,
+      "durationFrames": 407
+    },
+    {
+      "id": "scene4_workflows",
+      "en": "Writing code? Hold to dictate, wipe bad transcripts in half a second, and fire CJK-safe slash commands. Switch to Review mode, and the exact same dial becomes a tactile approve, reject, and abort console.",
+      "zh": "写代码时，它是按住说话、半秒清空重说与免疫中文输入法的斜杠命令台；切到评审方案，同一颗旋钮瞬间化身步骤批准、拒绝与中止控制台。",
+      "audioFile": "audio/scene4_workflows.mp3",
+      "audioDurationSec": 13.008,
+      "startFrame": 1161,
+      "durationFrames": 409
+    },
+    {
+      "id": "scene5_ecosystem",
+      "en": "Power users can hack config.json directly with instant zero-restart hot-reload. And with the open IDEAdapter protocol, adding Cursor, Claude Code, VS Code, or Zed takes just one Swift file.",
+      "zh": "极客玩家还可以直接编辑本地 config.json，保存即刻零重启热重载；基于开放的 IDEAdapter 协议，扩展 Cursor、Claude Code、VS Code 或 Zed 只需一个 Swift 文件。",
+      "audioFile": "audio/scene5_ecosystem.mp3",
+      "audioDurationSec": 12.48,
+      "startFrame": 1570,
+      "durationFrames": 393
+    },
+    {
+      "id": "scene6_outro",
+      "en": "Pure native Swift, zero dependencies, 100% local, and MIT open source. Build your own AI coding control surface — star VibeDial on GitHub.",
+      "zh": "纯原生 Swift，零第三方依赖，完全本地离线且 MIT 开源。打造专属于你的 AI 编程物理控制台——欢迎在 GitHub 点亮 Star。",
+      "audioFile": "audio/scene6_outro.mp3",
+      "audioDurationSec": 9.984,
+      "startFrame": 1963,
+      "durationFrames": 342
+    }
+  ]
+}
