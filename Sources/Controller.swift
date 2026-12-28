@@ -113,7 +113,7 @@ final class AU05Controller {
         hud.pillEnabled = cfg.appearance.showHUD
         if !cfg.appearance.showRing { hud.hideRing() }
         if !cfg.appearance.showHUD { hud.hidePill() }
-        hid.applyMicEnable(cfg.device.keepMicEnabled)
+        hid.applyMicEnable(cfg.deviceBool("au05", key: "keepMicEnabled", default: true))
 
         if showReloadToast {
             hud.showPill(

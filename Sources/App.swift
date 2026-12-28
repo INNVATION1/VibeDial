@@ -7,7 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let reopenNotification = Notification.Name("dev.vibedial.app.openSettings")
 
     private var statusItem: NSStatusItem!
-    private let configStore = ConfigStore()
+    private let configStore = ConfigStore(autoLoad: false)
     private let hid = AU05HIDManager()
     private let deviceStatus = DeviceStatusModel()
     private let permissionModel = PermissionStatusModel()
@@ -69,7 +69,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "dial.medium", accessibilityDescription: "VibeDial")
 
         configStore.onLog = { [weak self] m in self?.log("[CFG] \(m)") }
-        hid.wantMicEnabled = configStore.config.device.keepMicEnabled
+        configStore.loadAndStartWatching(deviceDefaults: [
+            "au05": .object([
+                "enabled": .bool(true),
+                "keepMicEnabled": .bool(true),
+            ])
+        ])
+        hid.wantMicEnabled = configStore.config.deviceBool("au05", key: "keepMicEnabled", default: true)
         hid.onLog = { [weak self] m in self?.log("[HID] \(m)") }
 
         controller = AU05Controller(hid: hid, configStore: configStore)

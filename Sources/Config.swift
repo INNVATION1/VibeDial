@@ -3,6 +3,97 @@ import Carbon.HIToolbox
 import Combine
 import Foundation
 
+// MARK: - Lossless Native JSON Container (for zero-conflict per-device configs)
+
+enum JSONValue: Codable, Equatable {
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+            return
+        }
+        // Strict Bool -> Int -> Double order preserves exact booleans and avoids `.0` float pollution on integers
+        if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+            return
+        }
+        if let i = try? c.decode(Int.self) {
+            self = .int(i)
+            return
+        }
+        if let d = try? c.decode(Double.self) {
+            self = .double(d)
+            return
+        }
+        if let s = try? c.decode(String.self) {
+            self = .string(s)
+            return
+        }
+        if let arr = try? c.decode([JSONValue].self) {
+            self = .array(arr)
+            return
+        }
+        if let obj = try? c.decode([String: JSONValue].self) {
+            self = .object(obj)
+            return
+        }
+        throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unsupported JSON value type")
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .bool(let b): try c.encode(b)
+        case .int(let i): try c.encode(i)
+        case .double(let d): try c.encode(d)
+        case .string(let s): try c.encode(s)
+        case .array(let arr): try c.encode(arr)
+        case .object(let obj): try c.encode(obj)
+        case .null: try c.encodeNil()
+        }
+    }
+
+    var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    var objectValue: [String: JSONValue]? {
+        if case .object(let obj) = self { return obj }
+        return nil
+    }
+
+    subscript(key: String) -> JSONValue? {
+        get {
+            guard case .object(let obj) = self else { return nil }
+            return obj[key]
+        }
+        set {
+            var obj = objectValue ?? [:]
+            obj[key] = newValue
+            self = .object(obj)
+        }
+    }
+
+    static func fromEncodable<T: Encodable>(_ value: T) -> JSONValue? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONDecoder().decode(JSONValue.self, from: data)
+    }
+
+    func decode<T: Decodable>(_ type: T.Type) throws -> T {
+        let data = try JSONEncoder().encode(self)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+
 enum AccentColorName: String, Codable, CaseIterable, Identifiable {
     case teal, blue, indigo, pink, purple, orange, cyan, green, red
 
@@ -301,10 +392,9 @@ struct AppearanceConfig: Codable, Equatable {
     )
 }
 
-struct DeviceConfig: Codable, Equatable {
-    var keepMicEnabled: Bool
-
-    static let `default` = DeviceConfig(keepMicEnabled: true)
+/// Legacy v1 top-level `device` block retained exclusively for lossless v1 -> v2 migration.
+private struct LegacyDeviceConfig: Codable {
+    var keepMicEnabled: Bool?
 }
 
 struct AppConfig: Codable, Equatable {
@@ -312,7 +402,79 @@ struct AppConfig: Codable, Equatable {
     var activeProfile: String
     var profiles: [ProfileConfig]
     var appearance: AppearanceConfig
-    var device: DeviceConfig
+    var devices: [String: JSONValue]
+
+    /// True when decoded from a v1 schema so `ConfigStore` can persist the upgraded v2 file cleanly once.
+    private(set) var decodedFromLegacyVersion: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case activeProfile
+        case profiles
+        case appearance
+        case devices
+        case legacyDevice = "device"
+    }
+
+    static func == (lhs: AppConfig, rhs: AppConfig) -> Bool {
+        lhs.version == rhs.version
+            && lhs.activeProfile == rhs.activeProfile
+            && lhs.profiles == rhs.profiles
+            && lhs.appearance == rhs.appearance
+            && lhs.devices == rhs.devices
+    }
+
+    init(
+        version: Int = 2,
+        activeProfile: String,
+        profiles: [ProfileConfig],
+        appearance: AppearanceConfig,
+        devices: [String: JSONValue] = [:]
+    ) {
+        self.version = version
+        self.activeProfile = activeProfile
+        self.profiles = profiles
+        self.appearance = appearance
+        self.devices = devices
+        self.decodedFromLegacyVersion = false
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = Self.defaultConfig()
+        let rawVersion = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        let hadDevicesKey = c.contains(.devices)
+        let legacy = try c.decodeIfPresent(LegacyDeviceConfig.self, forKey: .legacyDevice)
+
+        version = max(2, rawVersion)
+        decodedFromLegacyVersion = (rawVersion < 2) || !hadDevicesKey || (legacy != nil)
+        profiles = try c.decodeIfPresent([ProfileConfig].self, forKey: .profiles) ?? fallback.profiles
+        let rawActive = try c.decodeIfPresent(String.self, forKey: .activeProfile) ?? fallback.activeProfile
+        activeProfile = profiles.contains(where: { $0.name == rawActive }) ? rawActive : (profiles.first?.name ?? fallback.activeProfile)
+        appearance = try c.decodeIfPresent(AppearanceConfig.self, forKey: .appearance) ?? .default
+
+        var loadedDevices = try c.decodeIfPresent([String: JSONValue].self, forKey: .devices) ?? [:]
+        if let legacyMic = legacy?.keepMicEnabled {
+            var au05Obj = loadedDevices["au05"]?.objectValue ?? ["enabled": .bool(true)]
+            if au05Obj["keepMicEnabled"] == nil {
+                au05Obj["keepMicEnabled"] = .bool(legacyMic)
+            }
+            if au05Obj["enabled"] == nil {
+                au05Obj["enabled"] = .bool(true)
+            }
+            loadedDevices["au05"] = .object(au05Obj)
+        }
+        devices = loadedDevices
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(max(2, version), forKey: .version)
+        try c.encode(activeProfile, forKey: .activeProfile)
+        try c.encode(profiles, forKey: .profiles)
+        try c.encode(appearance, forKey: .appearance)
+        try c.encode(devices, forKey: .devices)
+    }
 
     static func defaultConfig() -> AppConfig {
         let daily = ProfileConfig(
@@ -356,11 +518,11 @@ struct AppConfig: Codable, Equatable {
         )
 
         return AppConfig(
-            version: 1,
+            version: 2,
             activeProfile: daily.name,
             profiles: [daily, planning, review],
             appearance: .default,
-            device: .default
+            devices: [:]
         )
     }
 
@@ -369,6 +531,21 @@ struct AppConfig: Codable, Equatable {
             return found
         }
         return profiles.first ?? Self.defaultConfig().profiles[0]
+    }
+
+    func deviceBool(_ deviceID: String, key: String, default defaultValue: Bool) -> Bool {
+        devices[deviceID]?[key]?.boolValue ?? defaultValue
+    }
+
+    mutating func setDeviceField(_ deviceID: String, key: String, value: JSONValue) {
+        var obj = devices[deviceID]?.objectValue ?? [:]
+        obj[key] = value
+        devices[deviceID] = .object(obj)
+    }
+
+    func decodeDevice<T: Decodable>(_ deviceID: String, as type: T.Type) throws -> T? {
+        guard let raw = devices[deviceID], raw != .null else { return nil }
+        return try raw.decode(T.self)
     }
 }
 
@@ -496,6 +673,7 @@ final class ConfigStore: ObservableObject {
     @Published var config: AppConfig
     @Published var lastReloadMessage: String = "已就绪"
     @Published var lastError: String?
+    @Published var deviceConfigWarning: String?
 
     let configDirURL: URL
     let configFileURL: URL
@@ -503,12 +681,14 @@ final class ConfigStore: ObservableObject {
     var onConfigChanged: ((AppConfig, Bool) -> Void)? // (config, fromExternalReload)
     var onLog: ((String) -> Void)?
 
+    private var registeredDeviceDefaults: [String: JSONValue] = [:]
     private var dirWatcher: DispatchSourceFileSystemObject?
     private var pendingReloadWork: DispatchWorkItem?
     private var lastSelfSaveTime: Date = .distantPast
     private var lastDiskSignature: String = ""
+    private var started = false
 
-    init() {
+    init(autoLoad: Bool = true) {
         let home = FileManager.default.homeDirectoryForCurrentUser
         configDirURL = home.appendingPathComponent(".config/vibedial", isDirectory: true)
         configFileURL = configDirURL.appendingPathComponent("config.json")
@@ -520,12 +700,58 @@ final class ConfigStore: ObservableObject {
             try? FileManager.default.createDirectory(at: configDirURL, withIntermediateDirectories: true)
             try? FileManager.default.copyItem(at: legacyURL, to: configFileURL)
         }
-        loadOrCreateInitial()
-        startWatching()
+        if autoLoad {
+            loadAndStartWatching(deviceDefaults: [:])
+        }
     }
 
     deinit {
         dirWatcher?.cancel()
+    }
+
+    /// Loads config once after `onLog` and device defaults are registered (avoiding startup double-writes
+    /// and never overwriting a syntax-broken user `config.json`).
+    func loadAndStartWatching(deviceDefaults: [String: JSONValue]) {
+        guard !started else {
+            seedRegisteredDeviceDefaults(deviceDefaults)
+            return
+        }
+        started = true
+        registeredDeviceDefaults = deviceDefaults
+        loadOrCreateInitial()
+        startWatching()
+    }
+
+    /// Performs safe top-level key backfill under `devices.<id>` without deep-merging nested `ActionSpec` fields.
+    func seedRegisteredDeviceDefaults(_ defaults: [String: JSONValue]) {
+        registeredDeviceDefaults = defaults
+        guard lastError == nil else { return }
+        var copy = config
+        if Self.backfillDeviceDefaults(into: &copy.devices, defaults: defaults) {
+            config = copy
+            saveToDisk()
+        }
+    }
+
+    private static func backfillDeviceDefaults(into devices: inout [String: JSONValue], defaults: [String: JSONValue]) -> Bool {
+        var changed = false
+        for (id, defVal) in defaults {
+            if devices[id] == nil || devices[id] == .null {
+                devices[id] = defVal
+                changed = true
+            } else if var existingObj = devices[id]?.objectValue, let defObj = defVal.objectValue {
+                var subChanged = false
+                for (k, v) in defObj where existingObj[k] == nil {
+                    existingObj[k] = v
+                    subChanged = true
+                }
+                if subChanged {
+                    devices[id] = .object(existingObj)
+                    changed = true
+                }
+            }
+        }
+        return changed
     }
 
     var currentProfile: ProfileConfig {
@@ -574,7 +800,9 @@ final class ConfigStore: ObservableObject {
     }
 
     func resetToDefaults() {
-        config = AppConfig.defaultConfig()
+        var fresh = AppConfig.defaultConfig()
+        _ = Self.backfillDeviceDefaults(into: &fresh.devices, defaults: registeredDeviceDefaults)
+        config = fresh
         lastError = nil
         lastReloadMessage = "已恢复默认配置"
         saveToDisk()
@@ -600,6 +828,7 @@ final class ConfigStore: ObservableObject {
             if !normalized.profiles.contains(where: { $0.name == normalized.activeProfile }) {
                 normalized.activeProfile = normalized.profiles[0].name
             }
+            _ = Self.backfillDeviceDefaults(into: &normalized.devices, defaults: registeredDeviceDefaults)
             config = normalized
             lastError = nil
             let timeStr = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
@@ -618,7 +847,8 @@ final class ConfigStore: ObservableObject {
         if FileManager.default.fileExists(atPath: configFileURL.path) {
             let rawText = (try? String(contentsOf: configFileURL, encoding: .utf8)) ?? ""
             reloadFromDisk(manual: true)
-            var needsSave = false
+            guard lastError == nil else { return }
+            var needsSave = config.decodedFromLegacyVersion
             if !rawText.contains("longPressAction") {
                 needsSave = true
             }
@@ -634,10 +864,18 @@ final class ConfigStore: ObservableObject {
                 config = migrated
                 needsSave = true
             }
-            if needsSave && lastError == nil {
+            var backfilled = config
+            if Self.backfillDeviceDefaults(into: &backfilled.devices, defaults: registeredDeviceDefaults) {
+                config = backfilled
+                needsSave = true
+            }
+            if needsSave {
                 saveToDisk()
             }
         } else {
+            var fresh = AppConfig.defaultConfig()
+            _ = Self.backfillDeviceDefaults(into: &fresh.devices, defaults: registeredDeviceDefaults)
+            config = fresh
             saveToDisk()
             lastReloadMessage = "已创建默认 config.json"
         }

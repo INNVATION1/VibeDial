@@ -306,15 +306,6 @@ struct SettingsRootView: View {
         )
     }
 
-    private var deviceBinding: Binding<DeviceConfig> {
-        Binding(
-            get: { store.config.device },
-            set: { updated in
-                store.update { $0.device = updated }
-            }
-        )
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -695,7 +686,12 @@ struct SettingsRootView: View {
         VStack(alignment: .leading, spacing: 12) {
             GroupBox("设备与系统行为") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle("连接 AU05 时自动保持机身麦克风开启（不改系统默认输入）", isOn: deviceBinding.keepMicEnabled)
+                    Toggle("连接 AU05 时自动保持机身麦克风开启（不改系统默认输入）", isOn: Binding(
+                        get: { store.config.deviceBool("au05", key: "keepMicEnabled", default: true) },
+                        set: { newVal in
+                            store.update { $0.setDeviceField("au05", key: "keepMicEnabled", value: .bool(newVal)) }
+                        }
+                    ))
                     Toggle("登录 macOS 时自动启动 VibeDial", isOn: Binding(
                         get: { deviceStatus.launchAtLogin },
                         set: { deviceStatus.setLaunchAtLogin($0) }
@@ -729,6 +725,10 @@ struct SettingsRootView: View {
                         Text("⚠️ \(err)")
                             .font(.caption)
                             .foregroundColor(.red)
+                    } else if let warn = store.deviceConfigWarning {
+                        Text("⚠️ 部分设备配置存在问题（已隔离）：\(warn)")
+                            .font(.caption)
+                            .foregroundColor(.orange)
                     }
 
                     ScrollView {
@@ -749,12 +749,31 @@ struct SettingsRootView: View {
     }
 
     private var footerBar: some View {
-        HStack {
-            Image(systemName: store.lastError == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundColor(store.lastError == nil ? .green : .red)
-            Text(store.lastError ?? store.lastReloadMessage)
+        let iconName: String
+        let iconColor: Color
+        let message: String
+        if let err = store.lastError {
+            iconName = "exclamationmark.triangle.fill"
+            iconColor = .red
+            message = err
+        } else if let warn = store.deviceConfigWarning {
+            iconName = "exclamationmark.triangle.fill"
+            iconColor = .orange
+            message = "设备配置警告：\(warn)"
+        } else {
+            iconName = "checkmark.circle.fill"
+            iconColor = .green
+            message = store.lastReloadMessage
+        }
+
+        return HStack {
+            Image(systemName: iconName)
+                .foregroundColor(iconColor)
+            Text(message)
                 .font(.caption)
                 .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer()
             Button("打开 JSON") { onOpenConfigFile() }
                 .controlSize(.small)
