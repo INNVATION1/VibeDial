@@ -4,7 +4,7 @@
 
 和常规快捷键映射工具相比，VibeDial 额外结合了 macOS Accessibility（辅助功能）接口去读取当前窗口的界面控件，让旋钮和实体键可以直接操作侧栏会话列表、输入框下沿工具条、模型多级菜单和历史消息滚动，同时提供轻量屏幕高亮框和可自定义的配置文件。
 
-🌐 [English](README.md) · **简体中文** · [适配其他客户端](docs/ADDING_AN_IDE.md) · [隐私说明](PRIVACY.md) · [演示视频 (v1.0.0)](https://github.com/INNVATION1/VibeDial/releases/tag/v1.0.0)
+🌐 [English](README.md) · **简体中文** · [适配新硬件](docs/ADDING_HARDWARE.md) · [适配其他客户端](docs/ADDING_AN_IDE.md) · [隐私说明](PRIVACY.md) · [演示视频 (v1.0.0)](https://github.com/INNVATION1/VibeDial/releases/tag/v1.0.0)
 
 [![VibeDial 偏好设置与 AU05 映射预览](docs/preview.jpg)](https://github.com/INNVATION1/VibeDial/releases/tag/v1.0.0)
 
@@ -12,7 +12,7 @@
 
 ## 当前支持范围与局限
 
-- **硬件**：目前仅在 **Ulanzi AU05 Vibe Key**（2.4GHz USB 接收器 `VID 0xFFF1 / PID 0x00DD`，固件 `v4.6.3`）上实测。
+- **硬件**：目前内置支持 **Ulanzi AU05 Vibe Key**（2.4GHz USB 接收器 `VID 0xFFF1 / PID 0x00DD`，固件 `v4.6.3`）。输入层已抽成可扩展的 [`HardwareProvider`](Sources/HardwareProvider.swift) / `HardwareHub` 架构（支持 1D 旋钮、2D 方向键、多键遥控器并内置 `--dump-hid` 键值嗅探器，详见 [适配新硬件](docs/ADDING_HARDWARE.md)）。
 - **目标客户端**：目前只实现了 **Google Antigravity** 适配。界面操作已抽成 [`IDEAdapter`](Sources/IDEAdapter.swift) 协议方便后续扩展，但仓库里尚未内置其他 IDE 适配器。
 - **系统**：仅支持 **macOS 13+**（依赖 AppKit、IOKit HID 和 Accessibility API）。
 - **UI 依赖说明**：侧栏、下沿控件和历史消息区的定位依赖 Chromium 的 `AXManualAccessibility` 树与部分布局规则；如果 Antigravity 后续大改前端结构，可能需要同步调整 [`Sources/AntigravityAX.swift`](Sources/AntigravityAX.swift) 中的选择器。
@@ -73,6 +73,24 @@ open VibeDial.app
 - 如果正在运行官方 **Ulanzi Studio**，请先退出以免争夺 AU05 的 HID 厂商通道。
 - 首次启动按引导窗口提示授予 **辅助功能** 和 **输入监控** 权限。
 - VibeDial 只会开启 AU05 机身麦克风开关，不会修改系统默认输入设备；如需用 AU05 麦听写，请在 Antigravity 的 **设置（`⌘+,`）→ 语音 → 麦克风** 中手动选择 **`AU05`**。
+
+---
+
+## 代码结构
+
+- [`Sources/HardwareProvider.swift`](Sources/HardwareProvider.swift) — 通用 `HardwareProvider` 协议、`HardwareHub` 多设备聚合器与分设备配置隔离。
+- [`Sources/HIDDebugDumper.swift`](Sources/HIDDebugDumper.swift) — 独立只读 `--dump-hid` 终端键值嗅探工具。
+- [`Sources/TEAProtocol.swift`](Sources/TEAProtocol.swift) / [`Sources/AU05HIDManager.swift`](Sources/AU05HIDManager.swift) — Ulanzi AU05 私有 TEA 协议编解码、IOKit HID 会话保活与休眠交还。
+- [`Sources/IDEAdapter.swift`](Sources/IDEAdapter.swift) / [`Sources/AntigravityAX.swift`](Sources/AntigravityAX.swift) — 目标客户端接口与 Google Antigravity 无障碍适配实现。
+- [`Sources/Controller.swift`](Sources/Controller.swift) — `VibeDialController` 顶层事件分发、2D 方向键路由与动作执行。
+- [`Sources/VoiceDictationCoordinator.swift`](Sources/VoiceDictationCoordinator.swift) — 按住说话状态机、麦灯反馈及面向脉冲固件遥控器的可选轻点锁定模式。
+- [`Sources/HistoryScrollEngine.swift`](Sources/HistoryScrollEngine.swift) — 120Hz 驱动阻尼物理滚屏引擎与右侧安全留白光标管理。
+- [`Sources/SpatialMenuNavigator.swift`](Sources/SpatialMenuNavigator.swift) — 侧栏、输入框下沿工具栏（L1）与多级弹层菜单（L2/L3+）导航。
+- [`Sources/HUDOverlay.swift`](Sources/HUDOverlay.swift) — 鼠标穿透、不抢焦点的 120Hz 弹簧光环与底部状态胶囊。
+- [`Sources/Config.swift`](Sources/Config.swift) / [`Sources/SettingsWindow.swift`](Sources/SettingsWindow.swift) — v2 分设备 JSON 配置（无损兼容 v1 自动迁移）、热重载与原生 SwiftUI 偏好设置窗口。
+- [`Sources/App.swift`](Sources/App.swift) / [`Sources/OnboardingWindow.swift`](Sources/OnboardingWindow.swift) — 菜单栏生命周期、`--dump-hid` 入口与权限引导窗。
+- [`au05_tool.py`](au05_tool.py) — 零依赖 AU05 板载配置备份/还原诊断脚本。
+- [`demo-video/`](demo-video/) — Remotion 演示视频渲染工程。
 
 ---
 
