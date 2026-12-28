@@ -229,7 +229,19 @@ private struct ButtonCardEditor: View {
 
                 Divider()
 
-                ActionSpecEditor(title: "短按 / 按住", spec: $button.shortAction, allowPushToTalk: allowPushToTalk)
+                ActionSpecEditor(
+                    title: "短按 / 按住",
+                    spec: Binding(
+                        get: { button.shortAction },
+                        set: { newSpec in
+                            button.shortAction = newSpec
+                            if newSpec.type == .pushToTalk {
+                                button.longAction = .none
+                            }
+                        }
+                    ),
+                    allowPushToTalk: allowPushToTalk
+                )
 
                 if button.shortAction.type != .pushToTalk {
                     Divider()

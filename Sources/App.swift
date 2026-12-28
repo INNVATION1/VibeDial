@@ -16,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var onboardingWindow: NSWindow?
     private var permissionPollTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
+    private let logQueue = DispatchQueue(label: "dev.vibedial.log", qos: .utility)
+    private let logDateFormatter = ISO8601DateFormatter()
 
     private var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -23,18 +25,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func log(_ msg: String) {
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(msg)\n"
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
-           let size = attrs[.size] as? Int, size > 512_000 {
-            try? Data().write(to: logURL)
-        }
-        if !FileManager.default.fileExists(atPath: logURL.path) {
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        }
-        if let fh = try? FileHandle(forWritingTo: logURL) {
-            defer { try? fh.close() }
-            _ = try? fh.seekToEnd()
-            try? fh.write(contentsOf: Data(line.utf8))
+        let now = Date()
+        let url = logURL
+        logQueue.async { [logDateFormatter] in
+            let line = "\(logDateFormatter.string(from: now)) \(msg)\n"
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? Int, size > 512_000 {
+                try? Data().write(to: url)
+            }
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            if let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: Data(line.utf8))
+            }
         }
     }
 
@@ -121,13 +127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         log("VibeDial terminating cleanly")
         permissionPollTimer?.invalidate()
-        controller.resetToChat(focusInput: false)
         hid.stop()
+        controller.resetToChat(focusInput: false)
     }
 
     @objc private func willSleep() {
-        controller.resetToChat(focusInput: false)
         hid.handleWillSleep()
+        controller.resetToChat(focusInput: false)
     }
 
     @objc private func didWake() {
@@ -177,11 +183,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(bi)
         }
 
+        let modeLine: String
         if let fw = hid.firmwareVersion {
-            let fi = NSMenuItem(title: "固件：v\(fw) · 滚轮模式：\(controller.mode.displayName)", action: nil, keyEquivalent: "")
-            fi.isEnabled = false
-            menu.addItem(fi)
+            modeLine = "固件：v\(fw) · 滚轮模式：\(controller.mode.displayName)"
+        } else {
+            modeLine = "滚轮模式：\(controller.mode.displayName)"
         }
+        let fi = NSMenuItem(title: modeLine, action: nil, keyEquivalent: "")
+        fi.isEnabled = false
+        menu.addItem(fi)
 
         if !permissionModel.allGranted {
             let permItem = NSMenuItem(title: "⚠️ 权限未完成：点击打开引导…", action: #selector(openOnboardingWindow), keyEquivalent: "")
@@ -291,14 +301,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         win.isReleasedWhenClosed = false
         win.center()
         onboardingWindow = win
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            self?.permissionPollTimer?.invalidate()
+            self?.permissionPollTimer = nil
+        }
         NSApp.activate()
         win.makeKeyAndOrderFront(nil)
 
         permissionPollTimer?.invalidate()
-        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        permissionPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
             self.permissionModel.refresh()
             if self.permissionModel.allGranted {
+                timer.invalidate()
+                self.permissionPollTimer = nil
                 self.hid.forceProbe()
                 self.refreshUI()
             }

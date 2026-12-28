@@ -35,6 +35,7 @@ final class AU05Controller {
     private struct ButtonRuntimeState {
         var held = false
         var longFired = false
+        var snapshotShortAction: ActionSpec = .none
         var longWork: DispatchWorkItem?
     }
 
@@ -54,6 +55,8 @@ final class AU05Controller {
     private var composerBarItems: [AXNodeInfo] = []
     private var composerBarIndex: Int = 0
     private var menuStack: [MenuLevel] = []
+    private var isMenuTransitioning = false
+    private var menuTransitionEpoch: UInt64 = 0
 
     // Per-button (slots 0, 1, 2) hold/long-press runtime state
     private var buttonStates: [Int: ButtonRuntimeState] = [:]
@@ -61,6 +64,7 @@ final class AU05Controller {
     // Push-to-talk runtime state
     private var pttActiveSlot: Int?
     private var pttStartedByUs = false
+    private var pendingPTTStopWork: DispatchWorkItem?
 
     // Dial single vs double vs long press detection
     private var dialHeld = false
@@ -73,6 +77,7 @@ final class AU05Controller {
 
     // History Reading Mode + 120Hz Inertial Physics Scroller
     private var historyViewport: AXNodeInfo?
+    private var historyViewportCacheTime: CFTimeInterval = 0
     private var savedMouseBeforeHistoryScroll: CGPoint?
     private var placedMouseForHistoryScroll: CGPoint?
     private var scrollTimer: DispatchSourceTimer?
@@ -137,11 +142,15 @@ final class AU05Controller {
         }
     }
 
-    func resetToChat(focusInput: Bool = false, showToast: String? = nil) {
+    private func cleanupTransientStateBeforeModeSwitch(closeOpenPopup: Bool) {
+        if closeOpenPopup, case .menu = mode, ax.isFrontmost() {
+            ax.sendKey(keyCode: CGKeyCode(kVK_Escape))
+        }
+        isMenuTransitioning = false
+        menuTransitionEpoch &+= 1
         stopHistoryScrollEngine()
         restoreMouseAfterHistoryScrollIfUntouched()
         historyViewport = nil
-        mode = .chat
         menuStack.removeAll()
         sidebarItems.removeAll()
         composerBarItems.removeAll()
@@ -150,6 +159,16 @@ final class AU05Controller {
         pendingMenuHUDWork?.cancel()
         pendingMenuHUDWork = nil
         idleResetWork?.cancel()
+        idleResetWork = nil
+    }
+
+    func resetToChat(focusInput: Bool = false, showToast: String? = nil, closeOpenPopup: Bool = true) {
+        cleanupTransientStateBeforeModeSwitch(closeOpenPopup: closeOpenPopup)
+        pendingDialClickWork?.cancel()
+        pendingDialClickWork = nil
+        pendingDialLongWork?.cancel()
+        pendingDialLongWork = nil
+        mode = .chat
         hud.hideRing()
         if focusInput {
             ax.focusMessageBox()
@@ -205,64 +224,62 @@ final class AU05Controller {
 
     // MARK: Generic Configurable Button Engine (Slots 0, 1, 2)
     private func handleConfiguredButton(slot: Int, down: Bool) {
+        if !down {
+            if pttActiveSlot == slot {
+                handlePushToTalk(slot: slot, down: false)
+                return
+            }
+            guard var state = buttonStates.removeValue(forKey: slot), state.held else { return }
+            state.longWork?.cancel()
+            state.longWork = nil
+            if !state.longFired {
+                executeAction(state.snapshotShortAction, slot: slot)
+            }
+            return
+        }
+
         guard let cfg = profile.buttonConfig(for: slot) else { return }
 
         // Fast path 1: Strict Push-to-Talk (zero delay on both press & release)
         if cfg.shortAction.type == .pushToTalk && cfg.longAction.type == .none {
-            handlePushToTalk(slot: slot, down: down)
+            handlePushToTalk(slot: slot, down: true)
             return
         }
 
         // Fast path 2: No long-press action -> fire immediately on press DOWN (zero latency!)
         if cfg.longAction.type == .none {
-            if down {
-                executeAction(cfg.shortAction, slot: slot)
-            }
+            executeAction(cfg.shortAction, slot: slot)
             return
         }
 
-        // Dual short/long press path
-        var state = buttonStates[slot] ?? ButtonRuntimeState()
-        if down {
-            guard !state.held else { return }
-            state.held = true
-            state.longFired = false
-            state.longWork?.cancel()
+        // Dual short/long press path (snapshots shortAction so mid-press profile switches never strand held state)
+        guard buttonStates[slot]?.held != true else { return }
+        var state = ButtonRuntimeState()
+        state.held = true
+        state.longFired = false
+        state.snapshotShortAction = cfg.shortAction
 
-            // If short action is push-to-talk while long action is ALSO set, fallback to standard hold timing
-            let threshold = max(0.25, Double(cfg.longPressMs) / 1000.0)
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                var st = self.buttonStates[slot] ?? ButtonRuntimeState()
-                guard st.held else { return }
-                st.longFired = true
-                st.longWork = nil
-                self.buttonStates[slot] = st
-                self.executeAction(cfg.longAction, slot: slot)
-            }
-            state.longWork = work
-            buttonStates[slot] = state
-            DispatchQueue.main.asyncAfter(deadline: .now() + threshold, execute: work)
-        } else {
-            guard state.held else { return }
-            state.held = false
-            state.longWork?.cancel()
-            state.longWork = nil
-            let firedLong = state.longFired
-            state.longFired = false
-            buttonStates[slot] = state
-            if !firedLong {
-                executeAction(cfg.shortAction, slot: slot)
-            }
+        let threshold = max(0.25, Double(cfg.longPressMs) / 1000.0)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, var st = self.buttonStates[slot], st.held else { return }
+            st.longFired = true
+            st.longWork = nil
+            self.buttonStates[slot] = st
+            self.executeAction(cfg.longAction, slot: slot)
         }
+        state.longWork = work
+        buttonStates[slot] = state
+        DispatchQueue.main.asyncAfter(deadline: .now() + threshold, execute: work)
     }
 
     private func handlePushToTalk(slot: Int, down: Bool) {
         if down {
+            pendingPTTStopWork?.cancel()
+            pendingPTTStopWork = nil
             guard pttActiveSlot == nil else { return }
             pttActiveSlot = slot
             if mode == .historyScroll {
-                resetToChat(focusInput: true)
+                resetToChat(focusInput: true, closeOpenPopup: false)
             }
             let switched = ax.activateIfNeeded()
             let delay: TimeInterval = switched ? 0.08 : 0.0
@@ -289,8 +306,12 @@ final class AU05Controller {
                 return
             }
             pttStartedByUs = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-                guard let self else { return }
+            pendingPTTStopWork?.cancel()
+            let switched = ax.activateIfNeeded()
+            let stopDelay: TimeInterval = switched ? 0.08 : 0.04
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.pttActiveSlot == nil else { return }
+                self.pendingPTTStopWork = nil
                 let stillRec = self.ax.isVoiceDictationRecording()
                 if stillRec != false {
                     self.ax.toggleVoiceDictation()
@@ -298,6 +319,8 @@ final class AU05Controller {
                 self.hud.showPill("🎙 录音已停止 · 按确认键发送", color: .systemGreen, anchorWindowAXFrame: self.windowFrame(), autoHideAfter: 1.8)
                 self.onLog?("PTT slot=\(slot) UP -> dictation stopped (stillRec=\(String(describing: stillRec)))")
             }
+            pendingPTTStopWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + stopDelay, execute: work)
         }
     }
 
@@ -306,9 +329,13 @@ final class AU05Controller {
         case .none:
             break
         case .pushToTalk:
-            _ = ax.activateIfNeeded()
-            ax.toggleVoiceDictation()
-            hud.showPill("🎙 切换语音听写", color: .systemRed, anchorWindowAXFrame: windowFrame(refresh: true), autoHideAfter: 1.5)
+            let switched = ax.activateIfNeeded()
+            let delay: TimeInterval = switched ? 0.08 : 0.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.ax.toggleVoiceDictation()
+                self.hud.showPill("🎙 切换语音听写", color: .systemRed, anchorWindowAXFrame: self.windowFrame(refresh: true), autoHideAfter: 1.5)
+            }
         case .confirm:
             handleConfirmPress()
         case .toggleHistoryScroll:
@@ -404,17 +431,21 @@ final class AU05Controller {
         if mode != .chat {
             resetToChat(focusInput: false)
         }
-        // If voice dictation was somehow still running, stop it first cleanly
-        if pttStartedByUs {
+        pendingPTTStopWork?.cancel()
+        pendingPTTStopWork = nil
+        let hadRunningPTT = pttStartedByUs
+        if hadRunningPTT {
             pttStartedByUs = false
             pttActiveSlot = nil
             hid.setMicFlick(false)
-            ax.toggleVoiceDictation()
         }
         let switched = ax.activateIfNeeded()
         let delay: TimeInterval = switched ? 0.08 : 0.0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
+            if hadRunningPTT && self.ax.isVoiceDictationRecording() != false {
+                self.ax.toggleVoiceDictation()
+            }
             guard self.ax.focusMessageBoxVerified() else {
                 self.hud.showPill("未检测到输入框，已取消清空", color: .systemOrange, anchorWindowAXFrame: self.windowFrame(refresh: true), autoHideAfter: 1.6)
                 self.onLog?("clearInput aborted: AXTextArea not focused")
@@ -539,16 +570,31 @@ final class AU05Controller {
     // MARK: Slot 4/5 — Dial Rotate (step: -1 = CCW/Left/Up, +1 = CW/Right/Down)
     private func handleDialRotate(step: Int) {
         let switched = ax.activateIfNeeded()
+        let delay: TimeInterval = switched ? 0.06 : 0.0
         switch mode {
         case .chat:
             let vk = step < 0 ? CGKeyCode(kVK_UpArrow) : CGKeyCode(kVK_DownArrow)
-            ax.sendKey(keyCode: vk)
+            if switched {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.ax.sendKey(keyCode: vk)
+                }
+            } else {
+                ax.sendKey(keyCode: vk)
+            }
         case .sidebar:
             scheduleIdleResetIfApplicable()
             if sidebarItems.isEmpty {
                 let vk = step < 0 ? CGKeyCode(kVK_UpArrow) : CGKeyCode(kVK_DownArrow)
-                ax.sendKey(keyCode: vk, flags: .maskAlternate)
-                hud.showPill("左侧 Session · \(step < 0 ? "上一对话" : "下一对话")", color: appearance.sidebarColor.nsColor, anchorWindowAXFrame: windowFrame(), autoHideAfter: 1.8)
+                let send = { [weak self] in
+                    guard let self else { return }
+                    self.ax.sendKey(keyCode: vk, flags: .maskAlternate)
+                    self.hud.showPill("左侧 Session · \(step < 0 ? "上一对话" : "下一对话")", color: self.appearance.sidebarColor.nsColor, anchorWindowAXFrame: self.windowFrame(), autoHideAfter: 1.8)
+                }
+                if switched {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: send)
+                } else {
+                    send()
+                }
             } else {
                 sidebarIndex = (sidebarIndex + step + sidebarItems.count) % sidebarItems.count
                 highlightCurrentSidebarItem()
@@ -570,13 +616,21 @@ final class AU05Controller {
             case .keyboardMenu:
                 menuStack.append(top)
                 let vk = step < 0 ? CGKeyCode(kVK_UpArrow) : CGKeyCode(kVK_DownArrow)
-                ax.sendKey(keyCode: vk)
-                pendingMenuHUDWork?.cancel()
-                let work = DispatchWorkItem { [weak self] in
-                    self?.syncKeyboardMenuHUD()
+                let send = { [weak self] in
+                    guard let self else { return }
+                    self.ax.sendKey(keyCode: vk)
+                    self.pendingMenuHUDWork?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.syncKeyboardMenuHUD()
+                    }
+                    self.pendingMenuHUDWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.022, execute: work)
                 }
-                pendingMenuHUDWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.022, execute: work)
+                if switched {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: send)
+                } else {
+                    send()
+                }
             case .axItems:
                 guard !top.items.isEmpty else {
                     enterComposerBarMode()
@@ -588,7 +642,7 @@ final class AU05Controller {
             }
         case .historyScroll:
             if switched {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     self?.applyHistoryScrollImpulse(step: step)
                 }
             } else {
@@ -608,36 +662,29 @@ final class AU05Controller {
     }
 
     private func enterHistoryScrollMode() {
-        if case .menu = mode {
-            ax.sendKey(keyCode: CGKeyCode(kVK_Escape))
-        }
-        stopHistoryScrollEngine()
-        menuStack.removeAll()
-        sidebarItems.removeAll()
-        composerBarItems.removeAll()
-        pendingSidebarRingWork?.cancel()
-        pendingMenuHUDWork?.cancel()
-        idleResetWork?.cancel()
+        cleanupTransientStateBeforeModeSwitch(closeOpenPopup: true)
 
         let switched = ax.activateIfNeeded()
         let delay: TimeInterval = switched ? 0.08 : 0.0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             _ = self.windowFrame(refresh: true)
-            guard let vp = self.ax.chatHistoryViewport() else {
-                self.hud.showPill("未检测到聊天历史区域（请确认 Antigravity 窗口在前台）", color: .systemOrange, anchorWindowAXFrame: self.windowFrame(), autoHideAfter: 2.0)
+            guard let vp = self.resolveHistoryViewport(forceRefresh: true) else {
+                self.mode = .chat
+                self.hud.hideRing()
+                self.onModeChange?(self.mode)
+                self.hud.showPill("未检测到聊天历史区域（请确认 \(self.ax.displayName) 窗口在前台）", color: .systemOrange, anchorWindowAXFrame: self.windowFrame(), autoHideAfter: 2.0)
                 self.onLog?("enterHistoryScrollMode failed: viewport not found")
                 return
             }
 
-            self.historyViewport = vp
             self.mode = .historyScroll
             self.onModeChange?(self.mode)
 
             // Move keyboard focus cleanly out of the message box onto the chat transcript container
             _ = self.ax.focusElement(vp.element)
 
-            // Position cursor inside a safe margin of the viewport if currently outside
+            // Position cursor inside the right safe margin of the viewport
             self.ensureCursorInHistoryViewport(vp.frame)
 
             // Draw a crystal-clear transparent-center 120Hz glowing border around the chat viewport
@@ -654,17 +701,40 @@ final class AU05Controller {
         }
     }
 
+    private func resolveHistoryViewport(forceRefresh: Bool = false) -> AXNodeInfo? {
+        let now = CACurrentMediaTime()
+        if !forceRefresh, let cached = historyViewport, (now - historyViewportCacheTime) < 2.0 {
+            return cached
+        }
+        if let fresh = ax.chatHistoryViewport() {
+            historyViewport = fresh
+            historyViewportCacheTime = now
+            return fresh
+        }
+        return nil
+    }
+
     private func ensureCursorInHistoryViewport(_ vpFrame: CGRect) {
         let cur = CGEvent(source: nil)?.location ?? .zero
-        let safeInner = vpFrame.insetBy(dx: 16, dy: 24)
-        if safeInner.contains(cur) {
+        if let placed = placedMouseForHistoryScroll, hypot(cur.x - placed.x, cur.y - placed.y) > 8.0 {
+            savedMouseBeforeHistoryScroll = cur
+        }
+        // Anchor strictly inside the empty right margin strip so wheel events are never trapped
+        // inside centered `<pre><code>` / diff inner scrollbars (`overscroll-behavior: contain`).
+        let stripMinX = max(vpFrame.minX + 16, vpFrame.maxX - 44)
+        let stripWidth = max(12, vpFrame.maxX - 10 - stripMinX)
+        let safeRightStrip = CGRect(
+            x: stripMinX,
+            y: vpFrame.minY + 24,
+            width: stripWidth,
+            height: max(20, vpFrame.height - 48)
+        )
+        if safeRightStrip.contains(cur) {
             return
         }
         if savedMouseBeforeHistoryScroll == nil {
             savedMouseBeforeHistoryScroll = cur
         }
-        // Anchor near the empty right padding of the scroll viewport so we never hover over links
-        // or get trapped inside an inner horizontally scrollable code block.
         let targetX = max(vpFrame.minX + 24, vpFrame.maxX - 28)
         let targetY = vpFrame.midY
         let target = CGPoint(x: targetX, y: targetY)
@@ -690,10 +760,7 @@ final class AU05Controller {
 
     private func applyHistoryScrollImpulse(step: Int) {
         guard step != 0 else { return }
-        if let vp = historyViewport {
-            ensureCursorInHistoryViewport(vp.frame)
-        } else if let vp = ax.chatHistoryViewport() {
-            historyViewport = vp
+        if let vp = resolveHistoryViewport(forceRefresh: false) {
             ensureCursorInHistoryViewport(vp.frame)
         }
 
@@ -787,6 +854,7 @@ final class AU05Controller {
 
     // MARK: Sidebar Mode Helpers
     private func enterSidebarMode() {
+        cleanupTransientStateBeforeModeSwitch(closeOpenPopup: true)
         _ = windowFrame(refresh: true)
         sidebarItems = ax.sidebarSessionItems()
         mode = .sidebar
@@ -862,14 +930,18 @@ final class AU05Controller {
 
     // MARK: Composer Bottom Bar (L1) & Nested Menus (L2, L3...)
     private func enterComposerBarMode() {
+        cleanupTransientStateBeforeModeSwitch(closeOpenPopup: true)
         _ = windowFrame(refresh: true)
-        composerBarItems = ax.composerBottomBarItems()
-        guard !composerBarItems.isEmpty else {
-            hud.showPill("未检测到对话框下沿控件（请确认 Antigravity 窗口在前台）", color: .systemOrange, anchorWindowAXFrame: windowFrame(), autoHideAfter: 2.2)
+        let items = ax.composerBottomBarItems()
+        guard !items.isEmpty else {
+            mode = .chat
+            hud.hideRing()
+            onModeChange?(mode)
+            hud.showPill("未检测到对话框下沿控件（请确认 \(ax.displayName) 窗口在前台）", color: .systemOrange, anchorWindowAXFrame: windowFrame(), autoHideAfter: 2.2)
             onLog?("Composer bar empty")
             return
         }
-        menuStack.removeAll()
+        composerBarItems = items
         mode = .composerBar
         composerBarIndex = min(composerBarIndex, composerBarItems.count - 1)
         onModeChange?(mode)
@@ -890,7 +962,10 @@ final class AU05Controller {
     }
 
     private func drillDownFromComposerBar() {
-        guard composerBarIndex >= 0 && composerBarIndex < composerBarItems.count else { return }
+        guard !isMenuTransitioning, composerBarIndex >= 0 && composerBarIndex < composerBarItems.count else { return }
+        isMenuTransitioning = true
+        menuTransitionEpoch &+= 1
+        let epoch = menuTransitionEpoch
         let trigger = composerBarItems[composerBarIndex]
         let triggerLabel = friendlyControlName(trigger.label)
         let beforeSigs = ax.snapshotInteractiveSignatures()
@@ -906,8 +981,9 @@ final class AU05Controller {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-            guard let self else { return }
+            guard let self, self.menuTransitionEpoch == epoch else { return }
             if let foc = self.ax.focusedElement(), foc.role == "AXMenuItem" {
+                self.isMenuTransitioning = false
                 self.menuStack.append(MenuLevel(kind: .keyboardMenu, items: [], index: 0, triggerLabel: triggerLabel))
                 self.mode = .menu(depth: self.menuStack.count + 1)
                 self.idleResetWork?.cancel()
@@ -920,7 +996,8 @@ final class AU05Controller {
             if isModelSelector {
                 self.ax.sendKey(keyCode: CGKeyCode(kVK_DownArrow))
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.menuTransitionEpoch == epoch else { return }
+                    self.isMenuTransitioning = false
                     if let foc = self.ax.focusedElement(), foc.role == "AXMenuItem" {
                         self.menuStack.append(MenuLevel(kind: .keyboardMenu, items: [], index: 0, triggerLabel: triggerLabel))
                         self.mode = .menu(depth: self.menuStack.count + 1)
@@ -935,6 +1012,7 @@ final class AU05Controller {
                 return
             }
 
+            self.isMenuTransitioning = false
             self.finishAXItemsFallback(beforeSigs: beforeSigs, barMinY: barMinY, triggerLabel: triggerLabel)
         }
     }
@@ -960,7 +1038,23 @@ final class AU05Controller {
     private func syncKeyboardMenuHUD() {
         guard let top = menuStack.last else { return }
         let depth = menuStack.count + 1
-        guard let foc = ax.focusedElement() else { return }
+        guard let foc = ax.focusedElement() else {
+            hud.hideRing()
+            return
+        }
+        // Ignore transient Chromium container focus while navigating between menu items
+        if foc.role == "AXMenu" { return }
+        // Guard against ghost ring wrapping the whole composer box if ARIA menu closed externally
+        guard foc.role == "AXMenuItem" else {
+            onLog?("KeyboardMenu focus left AXMenuItem (now '\(foc.role)') -> unwinding menu state")
+            menuStack.removeAll()
+            if foc.role == "AXTextArea" {
+                resetToChat(focusInput: false, closeOpenPopup: false)
+            } else {
+                returnToComposerBarL1()
+            }
+            return
+        }
         let accent = menuAccent(forDepth: depth)
         if foc.frame.width >= 16 && foc.frame.height >= 14 {
             hud.showRing(axFrame: foc.frame, color: accent)
@@ -991,23 +1085,28 @@ final class AU05Controller {
     }
 
     private func drillDownOrSelectMenuItem() {
+        guard !isMenuTransitioning else { return }
         guard let top = menuStack.last else {
             enterComposerBarMode()
             return
         }
 
         if top.kind == .keyboardMenu {
-            guard let foc = ax.focusedElement() else {
+            guard let foc = ax.focusedElement(), foc.role == "AXMenuItem" else {
                 enterComposerBarMode()
                 return
             }
             let focLabel = friendlyControlName(foc.label.isEmpty ? "当前项" : foc.label)
             if foc.hasPopup {
+                isMenuTransitioning = true
+                menuTransitionEpoch &+= 1
+                let epoch = menuTransitionEpoch
                 let beforeSig = foc.signature
                 ax.sendKey(keyCode: CGKeyCode(kVK_RightArrow))
                 onLog?("KeyboardMenu L\(menuStack.count + 1) hasPopup item '\(foc.label)' -> RightArrow into submenu")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.menuTransitionEpoch == epoch else { return }
+                    self.isMenuTransitioning = false
                     if let afterFoc = self.ax.focusedElement(), afterFoc.role == "AXMenuItem", afterFoc.signature != beforeSig {
                         self.menuStack.append(MenuLevel(kind: .keyboardMenu, items: [], index: 0, triggerLabel: focLabel))
                         self.mode = .menu(depth: self.menuStack.count + 1)
@@ -1029,6 +1128,9 @@ final class AU05Controller {
             enterComposerBarMode()
             return
         }
+        isMenuTransitioning = true
+        menuTransitionEpoch &+= 1
+        let epoch = menuTransitionEpoch
         let chosen = top.items[top.index]
         let chosenLabel = friendlyControlName(chosen.label.isEmpty ? "选项 \(top.index + 1)" : chosen.label)
         let beforeSigs = ax.snapshotInteractiveSignatures()
@@ -1038,7 +1140,8 @@ final class AU05Controller {
         onLog?("Pressed axItems menu L\(menuStack.count + 1) item: \(chosen.label)")
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-            guard let self else { return }
+            guard let self, self.menuTransitionEpoch == epoch else { return }
+            self.isMenuTransitioning = false
             let deeperItems = self.ax.findPopupItems(beforeSignatures: beforeSigs, excludeBelowY: barMinY)
             if !deeperItems.isEmpty {
                 self.menuStack.append(MenuLevel(kind: .axItems, items: deeperItems, index: 0, triggerLabel: chosenLabel))
@@ -1051,7 +1154,7 @@ final class AU05Controller {
 
             let stillOpen = top.items.contains { self.ax.isElementAlive($0.element) }
             if !stillOpen {
-                self.resetToChat(focusInput: true, showToast: "✅ 已选择：\(chosenLabel)")
+                self.resetToChat(focusInput: true, showToast: "✅ 已选择：\(chosenLabel)", closeOpenPopup: false)
                 self.onLog?("Leaf item closed popup -> returned to chat")
             } else {
                 self.highlightCurrentMenuItem()
@@ -1061,39 +1164,50 @@ final class AU05Controller {
     }
 
     private func activateKeyboardMenuLeaf(label: String) {
+        isMenuTransitioning = true
+        menuTransitionEpoch &+= 1
+        let epoch = menuTransitionEpoch
         let parentLabel = menuStack.last?.triggerLabel ?? ""
         ax.sendKey(keyCode: CGKeyCode(kVK_Return))
         onLog?("KeyboardMenu leaf '\(label)' -> Enter")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-            guard let self else { return }
+            guard let self, self.menuTransitionEpoch == epoch else { return }
+            self.isMenuTransitioning = false
             if let afterFoc = self.ax.focusedElement(), afterFoc.role == "AXMenuItem" {
                 self.syncKeyboardMenuHUD()
             } else {
                 let summary = parentLabel.isEmpty ? label : "\(parentLabel) · \(label)"
-                self.resetToChat(focusInput: true, showToast: "✅ 已选择：\(summary)")
+                self.resetToChat(focusInput: true, showToast: "✅ 已选择：\(summary)", closeOpenPopup: false)
                 self.onLog?("KeyboardMenu leaf applied -> returned to chat (\(summary))")
             }
         }
     }
 
     private func stepBackMenuLevel() {
+        guard !isMenuTransitioning else { return }
         guard let top = menuStack.last else {
-            resetToChat(focusInput: true, showToast: "↩ 已回到对话框")
+            resetToChat(focusInput: true, showToast: "↩ 已回到对话框", closeOpenPopup: false)
             return
         }
+
+        isMenuTransitioning = true
+        menuTransitionEpoch &+= 1
+        let epoch = menuTransitionEpoch
 
         if top.kind == .keyboardMenu && menuStack.count >= 2 {
             ax.sendKey(keyCode: CGKeyCode(kVK_LeftArrow))
             _ = menuStack.popLast()
             onLog?("Stepping back keyboardMenu L\(menuStack.count + 2) -> L\(menuStack.count + 1) via LeftArrow")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
-                guard let self else { return }
+                guard let self, self.menuTransitionEpoch == epoch else { return }
+                self.isMenuTransitioning = false
                 if let foc = self.ax.focusedElement(), foc.role == "AXMenuItem" {
                     self.mode = .menu(depth: self.menuStack.count + 1)
                     self.onModeChange?(self.mode)
                     self.syncKeyboardMenuHUD()
                     self.onLog?("Back at keyboardMenu L\(self.menuStack.count + 1) (focused='\(foc.label)')")
                 } else {
+                    self.menuStack.removeAll()
                     self.returnToComposerBarL1()
                 }
             }
@@ -1104,7 +1218,8 @@ final class AU05Controller {
         _ = menuStack.popLast()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self else { return }
+            guard let self, self.menuTransitionEpoch == epoch else { return }
+            self.isMenuTransitioning = false
             while let parent = self.menuStack.last {
                 if parent.kind == .keyboardMenu {
                     if let foc = self.ax.focusedElement(), foc.role == "AXMenuItem" {

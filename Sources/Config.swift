@@ -141,8 +141,15 @@ struct ButtonConfig: Codable, Equatable {
         self.longPressMs = longPressMs
     }
 
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        shortAction = try c.decodeIfPresent(ActionSpec.self, forKey: .shortAction) ?? .none
+        longAction = try c.decodeIfPresent(ActionSpec.self, forKey: .longAction) ?? .none
+        longPressMs = try c.decodeIfPresent(Int.self, forKey: .longPressMs) ?? 1000
+    }
+
     var summary: String {
-        if longAction.type == .none {
+        if shortAction.type == .pushToTalk || longAction.type == .none {
             return shortAction.summary
         }
         let sec = (longPressMs % 100 == 0)
@@ -334,7 +341,7 @@ struct AppConfig: Codable, Equatable {
 
         let review = ProfileConfig(
             name: "步骤审批",
-            micButton: ButtonConfig(shortAction: .pushToTalk, longAction: ActionSpec(type: .toggleVoiceMute), longPressMs: 800),
+            micButton: ButtonConfig(shortAction: .pushToTalk, longAction: .none, longPressMs: 1000),
             confirmButton: ButtonConfig(
                 shortAction: ActionSpec(type: .acceptStep),
                 longAction: .confirm,
@@ -450,6 +457,41 @@ enum KeyCodeLookup {
     }
 }
 
+enum ConfigErrorFormatter {
+    static func describe(_ error: Error) -> String {
+        guard let decErr = error as? DecodingError else {
+            return error.localizedDescription
+        }
+        func pathString(_ keys: [CodingKey]) -> String {
+            if keys.isEmpty { return "根对象" }
+            var out = ""
+            for k in keys {
+                if let idx = k.intValue {
+                    out += "[\(idx)]"
+                } else {
+                    out += out.isEmpty ? k.stringValue : ".\(k.stringValue)"
+                }
+            }
+            return out
+        }
+        switch decErr {
+        case .typeMismatch(let expected, let ctx):
+            return "字段 `\(pathString(ctx.codingPath))` 类型错误（应为 \(expected)）"
+        case .valueNotFound(let expected, let ctx):
+            return "字段 `\(pathString(ctx.codingPath))` 缺少值（应为 \(expected)）"
+        case .keyNotFound(let key, let ctx):
+            return "缺少必填字段 `\(pathString(ctx.codingPath + [key]))`"
+        case .dataCorrupted(let ctx):
+            let nsDebug = (ctx.underlyingError as NSError?)?.userInfo[NSDebugDescriptionErrorKey] as? String
+            let detail = nsDebug ?? ctx.debugDescription
+            let prefix = ctx.codingPath.isEmpty ? "" : "`\(pathString(ctx.codingPath))`: "
+            return "\(prefix)\(detail)"
+        @unknown default:
+            return decErr.localizedDescription
+        }
+    }
+}
+
 final class ConfigStore: ObservableObject {
     @Published var config: AppConfig
     @Published var lastReloadMessage: String = "已就绪"
@@ -462,7 +504,6 @@ final class ConfigStore: ObservableObject {
     var onLog: ((String) -> Void)?
 
     private var dirWatcher: DispatchSourceFileSystemObject?
-    private var dirFD: Int32 = -1
     private var pendingReloadWork: DispatchWorkItem?
     private var lastSelfSaveTime: Date = .distantPast
     private var lastDiskSignature: String = ""
@@ -485,7 +526,6 @@ final class ConfigStore: ObservableObject {
 
     deinit {
         dirWatcher?.cancel()
-        if dirFD >= 0 { close(dirFD) }
     }
 
     var currentProfile: ProfileConfig {
@@ -549,7 +589,8 @@ final class ConfigStore: ObservableObject {
         do {
             let data = try Data(contentsOf: configFileURL)
             let sig = "\(data.count)-\(data.hashValue)"
-            if !manual && sig == lastDiskSignature { return }
+            // Check `lastError == nil` so undoing (`Cmd+Z`) back to the prior valid file clears stale error banners
+            if !manual && sig == lastDiskSignature && lastError == nil { return }
             let decoded = try JSONDecoder().decode(AppConfig.self, from: data)
             guard !decoded.profiles.isEmpty else {
                 throw NSError(domain: "ConfigStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "profiles 不能为空"])
@@ -566,8 +607,9 @@ final class ConfigStore: ObservableObject {
             onLog?("Reloaded config.json (activeProfile='\(config.activeProfile)', profiles=\(config.profiles.count))")
             onConfigChanged?(config, !manual)
         } catch {
-            lastError = "config.json 解析失败：\(error.localizedDescription)"
-            onLog?("Config reload error: \(error.localizedDescription)")
+            let readable = ConfigErrorFormatter.describe(error)
+            lastError = "config.json 解析失败：\(readable)"
+            onLog?("Config reload error: \(readable)")
         }
     }
 
@@ -592,7 +634,7 @@ final class ConfigStore: ObservableObject {
                 config = migrated
                 needsSave = true
             }
-            if needsSave {
+            if needsSave && lastError == nil {
                 saveToDisk()
             }
         } else {
@@ -621,13 +663,16 @@ final class ConfigStore: ObservableObject {
 
     private func startWatching() {
         try? FileManager.default.createDirectory(at: configDirURL, withIntermediateDirectories: true)
-        dirFD = open(configDirURL.path, O_EVTONLY)
-        guard dirFD >= 0 else { return }
+        let fd = open(configDirURL.path, O_EVTONLY)
+        guard fd >= 0 else { return }
         let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: dirFD,
+            fileDescriptor: fd,
             eventMask: [.write, .rename, .extend, .attrib],
             queue: .main
         )
+        src.setCancelHandler {
+            close(fd)
+        }
         src.setEventHandler { [weak self] in
             guard let self else { return }
             // Ignore our own atomic write events within 400ms

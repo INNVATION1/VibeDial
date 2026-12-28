@@ -5,14 +5,16 @@ import IOKit.hid
 final class AU05HIDManager {
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
     private var vendorDevice: IOHIDDevice?
-    private var inputBuffer = [UInt8](repeating: 0, count: 64)
+    private let inputBufferSize = 64
+    private let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
     private var decoder = AU05EventDecoder()
+    private var started = false
 
     private var timer: Timer?
     private var lastOnlineQuery = Date.distantPast
     private var lastBatteryQuery = Date.distantPast
     private var lastHeartbeat = Date.distantPast
-    private var lastActivity = Date()
+    private var lastActivity = Date.distantPast
 
     private(set) var dongleConnected = false
     private(set) var deviceOnline = false
@@ -30,9 +32,14 @@ final class AU05HIDManager {
     var onKeyEvent: ((AU05KeyEvent) -> Void)?
     var onLog: ((String) -> Void)?
 
-    private let idleStandbySeconds: TimeInterval = 280 // slightly under 300s default standby so hardware can sleep cleanly
+    deinit {
+        stop()
+        inputBuffer.deallocate()
+    }
 
     func start() {
+        guard !started else { return }
+        started = true
         let match: [String: Any] = [
             kIOHIDVendorIDKey as String: AU05Protocol.vendorID,
             kIOHIDProductIDKey as String: AU05Protocol.productID,
@@ -69,10 +76,13 @@ final class AU05HIDManager {
     }
 
     func stop() {
+        guard started || vendorDevice != nil else { return }
+        started = false
         timer?.invalidate()
         timer = nil
         endSession(sendOffline: true)
         if let dev = vendorDevice {
+            IOHIDDeviceRegisterInputReportCallback(dev, inputBuffer, inputBufferSize, nil, nil)
             IOHIDDeviceUnscheduleFromRunLoop(dev, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDDeviceClose(dev, IOOptionBits(kIOHIDOptionsTypeNone))
             vendorDevice = nil
@@ -150,8 +160,8 @@ final class AU05HIDManager {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(
             device,
-            &inputBuffer,
-            inputBuffer.count,
+            inputBuffer,
+            inputBufferSize,
             { ctx, result, _, _, reportID, report, reportLength in
                 guard result == kIOReturnSuccess, let ctx else { return }
                 let me = Unmanaged<AU05HIDManager>.fromOpaque(ctx).takeUnretainedValue()
@@ -174,6 +184,9 @@ final class AU05HIDManager {
     private func handleRemoval(_ device: IOHIDDevice) {
         guard vendorDevice == device else { return }
         endSession(sendOffline: false)
+        IOHIDDeviceRegisterInputReportCallback(device, inputBuffer, inputBufferSize, nil, nil)
+        IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
         vendorDevice = nil
         dongleConnected = false
         deviceOnline = false
@@ -183,6 +196,7 @@ final class AU05HIDManager {
     }
 
     private func handleInputReport(reportID: UInt32, bytes: [UInt8]) {
+        guard !paused, !sleeping else { return }
         guard reportID == UInt32(AU05Protocol.reportID) else { return }
         guard let d = AU05Protocol.decodeReport(bytes) else { return }
 
@@ -328,11 +342,6 @@ final class AU05HIDManager {
                 lastBatteryQuery = now
                 _ = sendPayload(AU05Protocol.queryBattery)
             }
-
-            // Optional standby courtesy: if completely idle for >15 min, release host lock cleanly?
-            // Keep session alive while Antigravity is running so user can press mic anytime without waking delay,
-            // as long as Mac is awake.
-            _ = idleStandbySeconds
         }
     }
 
