@@ -133,6 +133,11 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
     case pushToTalk
     case confirm
     case toggleHistoryScroll
+    case scrollHistoryUp
+    case scrollHistoryDown
+    case toggleSidebar
+    case toggleComposerBar
+    case navigateBack
     case clearInput
     case injectText
     case shortcut
@@ -145,12 +150,27 @@ enum ActionKind: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Actions that run continuously while held (press to engage, release to disengage).
+    var isHoldContinuous: Bool {
+        switch self {
+        case .pushToTalk, .scrollHistoryUp, .scrollHistoryDown:
+            return true
+        default:
+            return false
+        }
+    }
+
     var displayName: String {
         switch self {
         case .none: return "不触发"
         case .pushToTalk: return "按住说话（松开停止）"
         case .confirm: return "智能确认（Enter / 菜单确认）"
         case .toggleHistoryScroll: return "切换历史上下文阅读模式"
+        case .scrollHistoryUp: return "按住向上滚聊天历史"
+        case .scrollHistoryDown: return "按住向下滚聊天历史"
+        case .toggleSidebar: return "切换左侧 Session 列表"
+        case .toggleComposerBar: return "切换对话框下沿菜单 (L1)"
+        case .navigateBack: return "安全逐级返回 / Esc"
         case .clearInput: return "清空输入框 (⌘A+⌫)"
         case .injectText: return "输入文本 / 斜杠命令"
         case .shortcut: return "发送快捷键组合"
@@ -177,6 +197,11 @@ struct ActionSpec: Codable, Equatable {
     static let pushToTalk = ActionSpec(type: .pushToTalk)
     static let confirm = ActionSpec(type: .confirm)
     static let toggleHistoryScroll = ActionSpec(type: .toggleHistoryScroll)
+    static let scrollHistoryUp = ActionSpec(type: .scrollHistoryUp)
+    static let scrollHistoryDown = ActionSpec(type: .scrollHistoryDown)
+    static let toggleSidebar = ActionSpec(type: .toggleSidebar)
+    static let toggleComposerBar = ActionSpec(type: .toggleComposerBar)
+    static let navigateBack = ActionSpec(type: .navigateBack)
     static let clearInput = ActionSpec(type: .clearInput)
 
     static func inject(_ text: String, autoSubmit: Bool = false, toast: String? = nil, color: AccentColorName = .orange) -> ActionSpec {
@@ -193,6 +218,11 @@ struct ActionSpec: Codable, Equatable {
         case .pushToTalk: return "按住说话"
         case .confirm: return "Enter / 确认"
         case .toggleHistoryScroll: return "历史上下文阅读"
+        case .scrollHistoryUp: return "按住上滚历史"
+        case .scrollHistoryDown: return "按住下滚历史"
+        case .toggleSidebar: return "左侧 Session"
+        case .toggleComposerBar: return "下沿菜单 (L1)"
+        case .navigateBack: return "返回 / Esc"
         case .clearInput: return "清空输入框"
         case .injectText:
             let t = (text ?? "").trimmingCharacters(in: .whitespaces)
@@ -240,7 +270,7 @@ struct ButtonConfig: Codable, Equatable {
     }
 
     var summary: String {
-        if shortAction.type == .pushToTalk || longAction.type == .none {
+        if shortAction.type.isHoldContinuous || longAction.type == .none {
             return shortAction.summary
         }
         let sec = (longPressMs % 100 == 0)

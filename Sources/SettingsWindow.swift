@@ -120,12 +120,17 @@ private struct ActionSpecEditor: View {
     let title: String
     @Binding var spec: ActionSpec
     let allowPushToTalk: Bool
+    var allowContinuousHold: Bool = true
 
     private let slashPresets = ["/btw ", "/swarm ", "/plan ", "/grill-me ", "/boost ", "/compact "]
     private let modPairs: [(String, String)] = [("cmd", "⌘"), ("opt", "⌥"), ("ctrl", "⌃"), ("shift", "⇧")]
 
     private var availableKinds: [ActionKind] {
-        allowPushToTalk ? ActionKind.allCases : ActionKind.allCases.filter { $0 != .pushToTalk }
+        ActionKind.allCases.filter { kind in
+            if kind == .pushToTalk && !allowPushToTalk { return false }
+            if !allowContinuousHold && kind.isHoldContinuous { return false }
+            return true
+        }
     }
 
     var body: some View {
@@ -289,17 +294,23 @@ private struct ButtonCardEditor: View {
                         get: { button.shortAction },
                         set: { newSpec in
                             button.shortAction = newSpec
-                            if newSpec.type == .pushToTalk {
+                            if newSpec.type.isHoldContinuous {
                                 button.longAction = .none
                             }
                         }
                     ),
-                    allowPushToTalk: allowPushToTalk
+                    allowPushToTalk: allowPushToTalk,
+                    allowContinuousHold: true
                 )
 
-                if button.shortAction.type != .pushToTalk {
+                if !button.shortAction.type.isHoldContinuous {
                     Divider()
-                    ActionSpecEditor(title: "长按动作", spec: $button.longAction, allowPushToTalk: false)
+                    ActionSpecEditor(
+                        title: "长按动作",
+                        spec: $button.longAction,
+                        allowPushToTalk: false,
+                        allowContinuousHold: false
+                    )
 
                     if button.longAction.type != .none {
                         HStack {
@@ -580,7 +591,8 @@ struct SettingsRootView: View {
                             get: { activeProfileBinding.wrappedValue.dial.longPressAction },
                             set: { activeProfileBinding.wrappedValue.dial.longPressAction = $0 }
                         ),
-                        allowPushToTalk: false
+                        allowPushToTalk: false,
+                        allowContinuousHold: false
                     )
 
                     if activeProfileBinding.wrappedValue.dial.longPressAction.type != .none {

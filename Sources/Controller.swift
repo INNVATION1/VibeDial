@@ -26,6 +26,7 @@ final class VibeDialController {
         var held = false
         var longFired = false
         var snapshotShortAction: ActionSpec = .none
+        var activeScrollSign: Double?
         var longWork: DispatchWorkItem?
     }
 
@@ -52,6 +53,12 @@ final class VibeDialController {
     private var buttonStates: [ScopedButtonKey: ButtonRuntimeState] = [:]
     private var dialStates: [String: DialPressState] = [:]
     private var idleResetWork: DispatchWorkItem?
+
+    // 2D D-Pad hold auto-repeat engine (epoch-fenced across mode changes)
+    private var dpadRepeatTimer: DispatchSourceTimer?
+    private var dpadRepeatKey: (providerID: String, direction: DPadDirection)?
+    private var dpadRepeatEpoch: UInt64 = 0
+    private var lastNavigateBackToChatTime: CFTimeInterval = 0
 
     var onModeChange: ((Mode) -> Void)?
     var onLog: ((String) -> Void)?
@@ -96,7 +103,8 @@ final class VibeDialController {
         voice.onLog = { [weak self] msg in self?.onLog?(msg) }
 
         scrollEngine.sensitivityProvider = { [weak self] in self?.profile.dial.historyScrollSensitivity ?? 1.0 }
-        scrollEngine.isInHistoryMode = { [weak self] in self?.mode == .historyScroll }
+        scrollEngine.currentModeProvider = { [weak self] in self?.mode ?? .chat }
+        scrollEngine.accentColorProvider = { [weak self] in self?.appearance.historyScrollColor.nsColor ?? .systemOrange }
 
         menuNavigator.appearanceProvider = { [weak self] in self?.appearance ?? .default }
         menuNavigator.windowFrameProvider = { [weak self] refresh in self?.windowFrame(refresh: refresh) }
@@ -104,6 +112,7 @@ final class VibeDialController {
         menuNavigator.currentModeProvider = { [weak self] in self?.mode ?? .chat }
         menuNavigator.onUpdateMode = { [weak self] newMode in
             guard let self else { return }
+            self.cancelDPadRepeat()
             self.mode = newMode
             self.onModeChange?(newMode)
         }
@@ -164,6 +173,10 @@ final class VibeDialController {
             ds.pendingLongWork?.cancel()
             ds.pendingClickWork?.cancel()
         }
+        if dpadRepeatKey?.providerID == providerID {
+            cancelDPadRepeat()
+        }
+        scrollEngine.cancelHolds(for: providerID)
         voice.cancelForProvider(providerID)
     }
 
@@ -171,6 +184,7 @@ final class VibeDialController {
         if closeOpenPopup, case .menu = mode, ax.isFrontmost() {
             ax.sendKey(keyCode: CGKeyCode(kVK_Escape))
         }
+        cancelDPadRepeat()
         scrollEngine.stop(clearViewport: true, restoreCursor: true)
         menuNavigator.resetState()
         idleResetWork?.cancel()
@@ -240,8 +254,8 @@ final class VibeDialController {
             handleDialRotate(step: step)
         case .dialPress(let dialProviderID, let down):
             handleDialPress(providerID: dialProviderID, down: down)
-        case .dpad:
-            break
+        case .dpad(let direction, let down):
+            handleDPad(providerID: providerID, direction: direction, down: down)
         case .profileButton(let key, let slot, let isMenuConfirm, let down):
             let cfg = resolveButtonConfig(for: slot)
             handleConfiguredButton(key: key, config: cfg, isMenuConfirm: isMenuConfirm, down: down)
@@ -261,6 +275,10 @@ final class VibeDialController {
             guard var state = buttonStates.removeValue(forKey: key), state.held else { return }
             state.longWork?.cancel()
             state.longWork = nil
+            if state.activeScrollSign != nil {
+                scrollEngine.handleContinuousHold(key: key, sign: 0, down: false)
+                return
+            }
             if !state.longFired {
                 executeAction(state.snapshotShortAction, sourceKey: key)
             }
@@ -281,6 +299,19 @@ final class VibeDialController {
         // Fast path 1: Push-to-Talk (strict hold-to-talk for AU05; optional tap-latch for pulse remotes)
         if config.shortAction.type == .pushToTalk && config.longAction.type == .none {
             voice.handle(key: key, down: true, allowTapLatch: hardware.prefersHybridPTT(for: key.providerID))
+            return
+        }
+
+        // Fast path 2: Continuous hold-to-scroll history (`scrollHistoryUp` / `scrollHistoryDown`)
+        if (config.shortAction.type == .scrollHistoryUp || config.shortAction.type == .scrollHistoryDown)
+            && config.longAction.type == .none {
+            guard buttonStates[key]?.held != true else { return }
+            let sign: Double = (config.shortAction.type == .scrollHistoryUp) ? 1.0 : -1.0
+            var state = ButtonRuntimeState()
+            state.held = true
+            state.activeScrollSign = sign
+            buttonStates[key] = state
+            scrollEngine.handleContinuousHold(key: key, sign: sign, down: true)
             return
         }
 
@@ -332,6 +363,26 @@ final class VibeDialController {
             handleConfirmPress()
         case .toggleHistoryScroll:
             handleToggleHistoryScroll()
+        case .scrollHistoryUp:
+            scrollEngine.performDiscreteNudge(sign: 1.0)
+        case .scrollHistoryDown:
+            scrollEngine.performDiscreteNudge(sign: -1.0)
+        case .toggleSidebar:
+            if mode == .sidebar {
+                resetToChat(focusInput: true, showToast: "↩ 已回到对话框", closeOpenPopup: false)
+            } else {
+                enterSidebarMode()
+            }
+        case .toggleComposerBar:
+            if mode == .composerBar {
+                resetToChat(focusInput: true, showToast: "↩ 已回到对话框", closeOpenPopup: false)
+            } else if case .menu = mode {
+                resetToChat(focusInput: true, showToast: "↩ 已回到对话框", closeOpenPopup: true)
+            } else {
+                enterComposerBarMode()
+            }
+        case .navigateBack:
+            handleNavigateBack()
         case .clearInput:
             handleClearInput()
         case .injectText:
@@ -403,6 +454,37 @@ final class VibeDialController {
                 self.menuNavigator.drillDownOrSelectMenuItem()
             case .historyScroll:
                 self.resetToChat(focusInput: true, showToast: "↩ 已回到输入框", closeOpenPopup: false)
+            }
+        }
+        if switched {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: perform)
+        } else {
+            perform()
+        }
+    }
+
+    private func handleNavigateBack() {
+        let now = CACurrentMediaTime()
+        let switched = ax.activateIfNeeded()
+        let perform = { [weak self] in
+            guard let self else { return }
+            switch self.mode {
+            case .menu:
+                self.menuNavigator.stepBackMenuLevel()
+            case .composerBar, .sidebar, .historyScroll:
+                self.lastNavigateBackToChatTime = now
+                self.resetToChat(focusInput: true, showToast: "↩ 已回到对话框", closeOpenPopup: false)
+            case .chat:
+                if self.voice.isRecordingActive {
+                    self.voice.stopNow(showStoppedToast: true)
+                    return
+                }
+                // Absorb rapid multi-tap Back presses within 300ms of exiting a navigation overlay
+                if now - self.lastNavigateBackToChatTime < 0.30 {
+                    return
+                }
+                self.ax.sendKey(keyCode: CGKeyCode(kVK_Escape))
+                self.onLog?("navigateBack in chat -> Escape")
             }
         }
         if switched {
@@ -604,6 +686,144 @@ final class VibeDialController {
             } else {
                 scrollEngine.applyRotaryImpulse(step: step)
             }
+        }
+    }
+
+    // MARK: - 2D D-Pad Spatial Navigation & Epoch-Fenced Auto-Repeat
+
+    private func handleDPad(providerID: String, direction: DPadDirection, down: Bool) {
+        let scrollKey = ScopedButtonKey(providerID: providerID, channelID: "dpad.\(direction.rawValue)")
+
+        if !down {
+            if let active = dpadRepeatKey, active.providerID == providerID && active.direction == direction {
+                cancelDPadRepeat()
+            }
+            scrollEngine.handleContinuousHold(key: scrollKey, sign: 0, down: false)
+            return
+        }
+
+        if mode == .historyScroll {
+            switch direction {
+            case .up:
+                cancelDPadRepeat()
+                scrollEngine.handleContinuousHold(key: scrollKey, sign: 1.0, down: true)
+            case .down:
+                cancelDPadRepeat()
+                scrollEngine.handleContinuousHold(key: scrollKey, sign: -1.0, down: true)
+            case .left, .right:
+                break // Ignore lateral thumb roll on circular D-Pad rings while scrolling history
+            }
+            return
+        }
+
+        let repeatable = performDPadStep(direction: direction, isRepeat: false)
+        if repeatable {
+            startDPadRepeat(providerID: providerID, direction: direction)
+        } else {
+            cancelDPadRepeat()
+        }
+    }
+
+    private func startDPadRepeat(providerID: String, direction: DPadDirection) {
+        cancelDPadRepeat()
+        dpadRepeatKey = (providerID, direction)
+        let epoch = dpadRepeatEpoch
+        let startMode = mode
+
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        t.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(70), leeway: .milliseconds(4))
+        t.setEventHandler { [weak self] in
+            guard let self, self.dpadRepeatEpoch == epoch, self.mode == startMode else {
+                self?.cancelDPadRepeat()
+                return
+            }
+            if !self.performDPadStep(direction: direction, isRepeat: true) {
+                self.cancelDPadRepeat()
+            }
+        }
+        dpadRepeatTimer = t
+        t.resume()
+    }
+
+    private func cancelDPadRepeat() {
+        dpadRepeatTimer?.cancel()
+        dpadRepeatTimer = nil
+        dpadRepeatKey = nil
+        dpadRepeatEpoch &+= 1
+    }
+
+    /// Executes one 2D D-Pad step and returns `true` iff holding the button should auto-repeat in the current mode.
+    private func performDPadStep(direction: DPadDirection, isRepeat: Bool) -> Bool {
+        let switched = ax.activateIfNeeded()
+        let delay: TimeInterval = switched ? 0.06 : 0.0
+
+        switch mode {
+        case .chat:
+            let vk: CGKeyCode
+            switch direction {
+            case .up: vk = CGKeyCode(kVK_UpArrow)
+            case .down: vk = CGKeyCode(kVK_DownArrow)
+            case .left: vk = CGKeyCode(kVK_LeftArrow)
+            case .right: vk = CGKeyCode(kVK_RightArrow)
+            }
+            if switched {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.ax.sendKey(keyCode: vk)
+                }
+            } else {
+                ax.sendKey(keyCode: vk)
+            }
+            return true
+
+        case .sidebar:
+            switch direction {
+            case .up:
+                menuNavigator.stepSidebar(step: -1, clampAtBounds: isRepeat, switchedDelay: delay)
+                return true
+            case .down:
+                menuNavigator.stepSidebar(step: +1, clampAtBounds: isRepeat, switchedDelay: delay)
+                return true
+            case .right:
+                resetToChat(focusInput: true, showToast: "↩ 已回到对话框", closeOpenPopup: false)
+                return false
+            case .left:
+                scheduleIdleResetIfApplicable()
+                return false
+            }
+
+        case .composerBar:
+            switch direction {
+            case .left:
+                menuNavigator.stepComposerBar(step: -1)
+                return true
+            case .right:
+                menuNavigator.stepComposerBar(step: +1)
+                return true
+            case .up:
+                // Composer bar sits physically below AXTextArea -> Up returns naturally to the input box
+                resetToChat(focusInput: true, showToast: "↩ 已回到输入框", closeOpenPopup: false)
+                return false
+            case .down:
+                scheduleIdleResetIfApplicable()
+                return false
+            }
+
+        case .menu:
+            switch direction {
+            case .up:
+                menuNavigator.stepCurrentMenu(step: -1, switchedDelay: delay)
+                return true
+            case .down:
+                menuNavigator.stepCurrentMenu(step: +1, switchedDelay: delay)
+                return true
+            case .right:
+                return menuNavigator.stepOrExpandMenuHorizontally(right: true, switchedDelay: delay)
+            case .left:
+                return menuNavigator.stepOrExpandMenuHorizontally(right: false, switchedDelay: delay)
+            }
+
+        case .historyScroll:
+            return false
         }
     }
 

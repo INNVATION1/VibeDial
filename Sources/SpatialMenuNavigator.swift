@@ -446,6 +446,74 @@ final class SpatialMenuNavigator {
         }
     }
 
+    /// 2D horizontal navigation inside an open menu (`Right` expands `hasPopup` submenus without ever firing
+    /// leaf `Enter`; `Left` steps back from L3+ to L2; same-row items inside custom popovers step horizontally).
+    func stepOrExpandMenuHorizontally(right: Bool, switchedDelay: TimeInterval) -> Bool {
+        guard var top = menuStack.last else { return false }
+
+        // Symmetric same-row neighbor lookup for multi-column custom popovers (`axItems`)
+        if top.kind == .axItems, top.index >= 0, top.index < top.items.count {
+            let cur = top.items[top.index]
+            let sameRowNeighbor: Int? = {
+                if right {
+                    return top.items.indices
+                        .filter { abs(top.items[$0].frame.midY - cur.frame.midY) <= 10 && top.items[$0].frame.midX > cur.frame.midX + 4 }
+                        .min(by: { top.items[$0].frame.midX < top.items[$1].frame.midX })
+                } else {
+                    return top.items.indices
+                        .filter { abs(top.items[$0].frame.midY - cur.frame.midY) <= 10 && top.items[$0].frame.midX < cur.frame.midX - 4 }
+                        .max(by: { top.items[$0].frame.midX < top.items[$1].frame.midX })
+                }
+            }()
+            if let nextIdx = sameRowNeighbor {
+                _ = menuStack.popLast()
+                top.index = nextIdx
+                menuStack.append(top)
+                highlightCurrentMenuItem()
+                return true
+            }
+        }
+
+        if right {
+            guard !isMenuTransitioning else { return false }
+            if top.kind == .keyboardMenu {
+                guard let foc = ax.focusedElement(), foc.role == "AXMenuItem", foc.hasPopup else { return false }
+                isMenuTransitioning = true
+                menuTransitionEpoch &+= 1
+                let epoch = menuTransitionEpoch
+                let focLabel = friendlyControlName(foc.label.isEmpty ? "当前项" : foc.label)
+                let beforeSig = foc.signature
+                let expand = { [weak self] in
+                    guard let self, self.menuTransitionEpoch == epoch else { return }
+                    self.ax.sendKey(keyCode: CGKeyCode(kVK_RightArrow))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                        guard let self, self.menuTransitionEpoch == epoch else { return }
+                        self.isMenuTransitioning = false
+                        guard case .menu = self.currentModeProvider() else { return }
+                        if let afterFoc = self.ax.focusedElement(), afterFoc.role == "AXMenuItem", afterFoc.signature != beforeSig {
+                            self.menuStack.append(MenuLevel(kind: .keyboardMenu, items: [], index: 0, triggerLabel: focLabel))
+                            self.onUpdateMode?(.menu(depth: self.menuStack.count + 1))
+                            self.syncKeyboardMenuHUD()
+                        }
+                    }
+                }
+                if switchedDelay > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + switchedDelay, execute: expand)
+                } else {
+                    expand()
+                }
+            } else if top.index >= 0 && top.index < top.items.count && top.items[top.index].hasPopup {
+                drillDownOrSelectMenuItem()
+            }
+            return false
+        } else {
+            if menuStack.count >= 2 {
+                stepBackMenuLevel()
+            }
+            return false
+        }
+    }
+
     private func highlightCurrentComposerBarItem() {
         guard composerBarIndex >= 0 && composerBarIndex < composerBarItems.count else { return }
         let item = composerBarItems[composerBarIndex]
