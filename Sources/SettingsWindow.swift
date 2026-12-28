@@ -3,29 +3,83 @@ import ServiceManagement
 import SwiftUI
 
 final class DeviceStatusModel: ObservableObject {
-    @Published var dongleConnected = false
-    @Published var deviceOnline = false
-    @Published var sessionActive = false
+    enum BadgeTone {
+        case green, yellow, orange, red, gray
+
+        var color: Color {
+            switch self {
+            case .green: return .green
+            case .yellow: return .yellow
+            case .orange: return .orange
+            case .red: return .red
+            case .gray: return .gray
+            }
+        }
+    }
+
+    @Published var snapshots: [HardwareStatusSnapshot] = []
     @Published var paused = false
-    @Published var batteryPercent: Int?
-    @Published var batteryCharging = false
+    @Published var badgeText: String = "未连接"
+    @Published var badgeTone: BadgeTone = .gray
     @Published var firmwareVersion: String?
     @Published var currentModeName: String = "对话框（默认）"
     @Published var axTrusted: Bool = true
     @Published var launchAtLogin: Bool = false
     @Published var loginItemError: String?
 
-    func sync(from hid: AU05HIDManager, mode: AU05Controller.Mode) {
-        dongleConnected = hid.dongleConnected
-        deviceOnline = hid.deviceOnline
-        sessionActive = hid.sessionActive
-        paused = hid.paused
-        batteryPercent = hid.battery?.percent
-        batteryCharging = hid.battery?.charging ?? false
-        firmwareVersion = hid.firmwareVersion
+    func sync(from hub: HardwareHub, mode: VibeDialController.Mode) {
+        let snaps = hub.snapshots
+        snapshots = snaps
+        paused = hub.paused
+        firmwareVersion = hub.primaryFirmwareVersion()
         currentModeName = mode.displayName
         axTrusted = AXIsProcessTrusted()
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
+
+        if hub.paused {
+            badgeText = "已暂停"
+            badgeTone = .orange
+            return
+        }
+
+        let actives = snaps.filter { $0.state.isActive }
+        if actives.count == 1, let dev = actives.first {
+            let bat = dev.battery.map { " \($0.percent)%" } ?? ""
+            badgeText = snaps.count == 1 ? "在线\(bat)" : "在线 · \(dev.shortName)\(bat)"
+            badgeTone = .green
+            return
+        }
+        if actives.count > 1 {
+            badgeText = "\(actives.count) 台设备在线"
+            badgeTone = .green
+            return
+        }
+        if snaps.contains(where: { snap in
+            if snap.configError != nil { return true }
+            if case .error = snap.state { return true }
+            return false
+        }) {
+            badgeText = "设备异常"
+            badgeTone = .red
+            return
+        }
+        if let st = snaps.first(where: { if case .standby = $0.state { return true }; return false }) {
+            badgeText = snaps.count == 1 ? "待机中" : "\(st.shortName) 待机中"
+            badgeTone = .yellow
+            return
+        }
+        if snaps.contains(where: { $0.state == .connecting }) {
+            badgeText = "连接中…"
+            badgeTone = .yellow
+            return
+        }
+        if !snaps.isEmpty && snaps.allSatisfy({ $0.state == .disabled }) {
+            badgeText = "已禁用"
+            badgeTone = .gray
+            return
+        }
+        badgeText = "未连接"
+        badgeTone = .gray
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -431,16 +485,10 @@ struct SettingsRootView: View {
     }
 
     private var statusPill: some View {
-        let (text, color): (String, Color) = {
-            if !deviceStatus.dongleConnected { return ("未连接", .gray) }
-            if deviceStatus.paused { return ("已暂停", .orange) }
-            if !deviceStatus.deviceOnline { return ("待机中", .yellow) }
-            let bat = deviceStatus.batteryPercent.map { " \($0)%" } ?? ""
-            return ("在线\(bat)", .green)
-        }()
+        let color = deviceStatus.badgeTone.color
         return HStack(spacing: 4) {
             Circle().fill(color).frame(width: 7, height: 7)
-            Text(text).font(.caption2.weight(.semibold))
+            Text(deviceStatus.badgeText).font(.caption2.weight(.semibold))
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
@@ -682,16 +730,56 @@ struct SettingsRootView: View {
         }
     }
 
+    private func snapshotDotColor(_ snap: HardwareStatusSnapshot) -> Color {
+        if snap.configError != nil { return .red }
+        switch snap.state {
+        case .active: return .green
+        case .standby, .connecting: return .yellow
+        case .error: return .red
+        case .disabled, .disconnected: return .gray
+        }
+    }
+
     private var jsonTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            GroupBox("设备与系统行为") {
+            GroupBox("硬件驱动与系统行为") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle("连接 AU05 时自动保持机身麦克风开启（不改系统默认输入）", isOn: Binding(
-                        get: { store.config.deviceBool("au05", key: "keepMicEnabled", default: true) },
-                        set: { newVal in
-                            store.update { $0.setDeviceField("au05", key: "keepMicEnabled", value: .bool(newVal)) }
+                    ForEach(deviceStatus.snapshots) { snap in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(snapshotDotColor(snap))
+                                    .frame(width: 8, height: 8)
+                                Text(snap.detailLine)
+                                    .font(.subheadline)
+                                Spacer()
+                                Toggle("启用", isOn: Binding(
+                                    get: { store.config.deviceBool(snap.id, key: "enabled", default: true) },
+                                    set: { newVal in
+                                        store.update { $0.setDeviceField(snap.id, key: "enabled", value: .bool(newVal)) }
+                                    }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                            }
+
+                            if store.config.deviceBool(snap.id, key: "enabled", default: true) {
+                                ForEach(snap.settingsToggles) { toggle in
+                                    Toggle(toggle.title, isOn: Binding(
+                                        get: { store.config.deviceBool(snap.id, key: toggle.key, default: toggle.defaultValue) },
+                                        set: { newVal in
+                                            store.update { $0.setDeviceField(snap.id, key: toggle.key, value: .bool(newVal)) }
+                                        }
+                                    ))
+                                    .font(.caption)
+                                    .padding(.leading, 16)
+                                }
+                            }
                         }
-                    ))
+                    }
+
+                    Divider()
+
                     Toggle("登录 macOS 时自动启动 VibeDial", isOn: Binding(
                         get: { deviceStatus.launchAtLogin },
                         set: { deviceStatus.setLaunchAtLogin($0) }

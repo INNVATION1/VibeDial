@@ -51,7 +51,7 @@ struct PermissionOnboardingView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("欢迎使用 VibeDial")
                         .font(.title3.weight(.semibold))
-                    Text("需要以下两项本地 macOS 权限以读取 Ulanzi AU05 旋钮并控制 AI 编程客户端界面（完全离线、不上传任何数据）。")
+                    Text("需要以下两项本地 macOS 权限以读取外接旋钮/蓝牙控制器并控制 AI 编程客户端界面（完全离线、不上传任何数据）。")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -69,7 +69,7 @@ struct PermissionOnboardingView: View {
 
             permissionRow(
                 title: "2. 输入监控 (Input Monitoring)",
-                subtitle: "用于通过 USB HID 读取 Ulanzi AU05 物理按键与旋钮信号",
+                subtitle: "用于通过 HID 读取 Ulanzi AU05 或其他已适配外设的按键与旋钮信号",
                 granted: model.inputMonitoringGranted,
                 actionTitle: "打开输入监控设置",
                 action: { model.requestInputMonitoring() }

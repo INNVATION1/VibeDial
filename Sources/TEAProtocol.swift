@@ -1,14 +1,7 @@
 import Foundation
 
-struct BatteryReading: Equatable {
-    let percent: Int
-    let millivolts: Int
-    let charging: Bool
-    let full: Bool
-}
-
 struct AU05KeyEvent: Equatable {
-    let slot: Int      // 0=Mic, 1=Confirm, 2=Reject(/swarm), 3=DialPress, 4=DialCW, 5=DialCCW
+    let slot: Int      // 0=Mic, 1=Confirm, 2=Secondary, 3=DialPress, 4=DialCW, 5=DialCCW
     let down: Bool
     let logicalCode: UInt8
 }

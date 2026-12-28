@@ -8,10 +8,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem!
     private let configStore = ConfigStore(autoLoad: false)
-    private let hid = AU05HIDManager()
+    private let hardwareHub = HardwareHub()
     private let deviceStatus = DeviceStatusModel()
     private let permissionModel = PermissionStatusModel()
-    private var controller: AU05Controller!
+    private var controller: VibeDialController!
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var permissionPollTimer: Timer?
@@ -69,26 +69,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "dial.medium", accessibilityDescription: "VibeDial")
 
         configStore.onLog = { [weak self] m in self?.log("[CFG] \(m)") }
-        configStore.loadAndStartWatching(deviceDefaults: [
-            "au05": .object([
-                "enabled": .bool(true),
-                "keepMicEnabled": .bool(true),
-            ])
-        ])
-        hid.wantMicEnabled = configStore.config.deviceBool("au05", key: "keepMicEnabled", default: true)
-        hid.onLog = { [weak self] m in self?.log("[HID] \(m)") }
+        hardwareHub.onLog = { [weak self] m in self?.log(m) }
+        hardwareHub.onConfigWarningChange = { [weak self] warn in
+            DispatchQueue.main.async {
+                self?.configStore.deviceConfigWarning = warn
+            }
+        }
 
-        controller = AU05Controller(hid: hid, configStore: configStore)
+        configStore.loadAndStartWatching(deviceDefaults: hardwareHub.defaultDeviceConfigs())
+        hardwareHub.applyConfig(configStore.config, forceAll: true)
+
+        controller = VibeDialController(hardware: hardwareHub, configStore: configStore)
         controller.onLog = { [weak self] m in self?.log("[CTRL] \(m)") }
 
         configStore.onConfigChanged = { [weak self] cfg, fromExternal in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.hardwareHub.applyConfig(cfg)
                 self.controller.applyConfigToRuntime(cfg, showReloadToast: fromExternal)
                 self.refreshUI()
             }
         }
-        hid.onStateChange = { [weak self] in
+        hardwareHub.onStateChange = { [weak self] in
             DispatchQueue.main.async { self?.refreshUI() }
         }
         controller.onModeChange = { [weak self] _ in
@@ -113,9 +115,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         permissionModel.refresh()
-        log("VibeDial launched (AXTrusted=\(permissionModel.accessibilityGranted), InputMon=\(permissionModel.inputMonitoringGranted), config=\(configStore.configFileURL.path))")
+        log("VibeDial launched (AXTrusted=\(permissionModel.accessibilityGranted), InputMon=\(permissionModel.inputMonitoringGranted), providers=\(hardwareHub.providers.map(\.id)), config=\(configStore.configFileURL.path))")
 
-        hid.start()
+        hardwareHub.start()
         refreshUI()
 
         if !permissionModel.allGranted {
@@ -133,38 +135,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         log("VibeDial terminating cleanly")
         permissionPollTimer?.invalidate()
-        hid.stop()
+        hardwareHub.stop()
         controller.resetToChat(focusInput: false)
     }
 
     @objc private func willSleep() {
-        hid.handleWillSleep()
+        hardwareHub.handleWillSleep()
         controller.resetToChat(focusInput: false)
     }
 
     @objc private func didWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.hid.handleDidWake()
+            self?.hardwareHub.handleDidWake()
         }
     }
 
     private func statusSummary() -> String {
-        if let err = hid.lastError { return "⚠️ \(err)" }
-        if !hid.dongleConnected { return "未检测到 AU05 接收器" }
-        if hid.paused { return "已暂停（已交还设备原生按键）" }
-        if !hid.deviceOnline { return "AU05 待机中（按任意键或转滚轮即唤醒）" }
-        if hid.sessionActive { return "已连接 · \(controller.ax.displayName) 映射激活" }
-        return "正在连接 AU05…"
+        hardwareHub.statusSummary(targetAppName: controller.ax.displayName)
     }
 
     private func refreshUI() {
         permissionModel.refresh()
-        deviceStatus.sync(from: hid, mode: controller.mode)
+        deviceStatus.sync(from: hardwareHub, mode: controller.mode)
         refreshMenu()
     }
 
     private func refreshMenu() {
-        if let bat = hid.battery, hid.deviceOnline {
+        if let bat = hardwareHub.primaryBatteryForMenuBar() {
             statusItem.button?.title = " \(bat.percent)%" + (bat.charging ? "⚡" : "")
         } else {
             statusItem.button?.title = ""
@@ -182,22 +179,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         st.isEnabled = false
         menu.addItem(st)
 
-        if let bat = hid.battery {
-            let bStr = "电量：\(bat.percent)%（\(bat.millivolts) mV）" + (bat.charging ? " · 充电中" : "")
-            let bi = NSMenuItem(title: bStr, action: nil, keyEquivalent: "")
-            bi.isEnabled = false
-            menu.addItem(bi)
-        }
-
-        let modeLine: String
-        if let fw = hid.firmwareVersion {
-            modeLine = "固件：v\(fw) · 滚轮模式：\(controller.mode.displayName)"
+        let snaps = hardwareHub.snapshots
+        if snaps.count == 1, let only = snaps.first {
+            if let bat = only.battery {
+                let mvPart = bat.millivolts.map { "（\($0) mV）" } ?? ""
+                let bStr = "电量：\(bat.percent)%\(mvPart)" + (bat.charging ? " · 充电中" : "")
+                let bi = NSMenuItem(title: bStr, action: nil, keyEquivalent: "")
+                bi.isEnabled = false
+                menu.addItem(bi)
+            }
+            let modeTitle: String
+            if let fw = only.firmwareVersion {
+                modeTitle = "固件：v\(fw) · 当前模式：\(controller.mode.displayName)"
+            } else {
+                modeTitle = "当前模式：\(controller.mode.displayName)"
+            }
+            let mi = NSMenuItem(title: modeTitle, action: nil, keyEquivalent: "")
+            mi.isEnabled = false
+            menu.addItem(mi)
         } else {
-            modeLine = "滚轮模式：\(controller.mode.displayName)"
+            let mi = NSMenuItem(title: "当前模式：\(controller.mode.displayName)", action: nil, keyEquivalent: "")
+            mi.isEnabled = false
+            menu.addItem(mi)
+
+            let notable = snaps.filter { snap in
+                if snap.configError != nil { return true }
+                switch snap.state {
+                case .active, .standby, .connecting, .error:
+                    return true
+                case .disabled, .disconnected:
+                    return false
+                }
+            }
+            for snap in notable {
+                let di = NSMenuItem(title: "  • \(snap.detailLine)", action: nil, keyEquivalent: "")
+                di.isEnabled = false
+                menu.addItem(di)
+            }
         }
-        let fi = NSMenuItem(title: modeLine, action: nil, keyEquivalent: "")
-        fi.isEnabled = false
-        menu.addItem(fi)
 
         if !permissionModel.allGranted {
             let permItem = NSMenuItem(title: "⚠️ 权限未完成：点击打开引导…", action: #selector(openOnboardingWindow), keyEquivalent: "")
@@ -241,14 +260,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let pauseItem = NSMenuItem(
-            title: hid.paused ? "恢复映射" : "暂停映射（交还硬件原生按键）",
+            title: hardwareHub.paused ? "恢复映射" : "暂停映射（交还硬件原生按键）",
             action: #selector(togglePause),
             keyEquivalent: "p"
         )
         pauseItem.target = self
         menu.addItem(pauseItem)
 
-        let resetModeItem = NSMenuItem(title: "重置滚轮到对话框态 (L0)", action: #selector(resetMode), keyEquivalent: "r")
+        let resetModeItem = NSMenuItem(title: "重置交互态到对话框 (L0)", action: #selector(resetMode), keyEquivalent: "r")
         resetModeItem.target = self
         menu.addItem(resetModeItem)
 
@@ -290,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.onboardingWindow?.close()
             self.permissionPollTimer?.invalidate()
             self.permissionPollTimer = nil
-            self.hid.forceProbe()
+            self.hardwareHub.forceProbe()
             self.refreshUI()
             if self.permissionModel.allGranted {
                 self.openSettingsWindow()
@@ -328,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self.permissionModel.allGranted {
                 timer.invalidate()
                 self.permissionPollTimer = nil
-                self.hid.forceProbe()
+                self.hardwareHub.forceProbe()
                 self.refreshUI()
             }
         }
@@ -371,8 +390,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func togglePause() {
-        hid.setPaused(!hid.paused)
-        if hid.paused { controller.resetToChat(focusInput: false) }
+        let nextPaused = !hardwareHub.paused
+        hardwareHub.setPaused(nextPaused)
+        if nextPaused { controller.resetToChat(focusInput: false) }
         refreshUI()
     }
 

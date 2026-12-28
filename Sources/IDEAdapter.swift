@@ -2,6 +2,12 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+/// Magic `CGEventField.eventSourceUserData` tag attached to synthetic key/scroll events posted by VibeDial.
+/// Hardware providers using `CGEventTap` must pass through events carrying this tag to prevent self-swallowing loops.
+enum VibeDialSyntheticEvent {
+    static let userDataTag: Int64 = 0x5644_4941 // "VDIA"
+}
+
 /// Represents a discovered interactive accessibility element in a target IDE/AI app.
 struct AXNodeInfo {
     let element: AXUIElement
@@ -16,7 +22,7 @@ struct AXNodeInfo {
     }
 }
 
-/// Extensible adapter protocol so AU05's spatial Click-Wheel controller can drive
+/// Extensible adapter protocol so VibeDial's spatial controller can drive
 /// Antigravity today and community-contributed AI IDEs (Cursor, Claude Code, VS Code, Zed, etc.) next.
 protocol IDEAdapter: AnyObject {
     var id: String { get }
@@ -24,6 +30,7 @@ protocol IDEAdapter: AnyObject {
     var bundleID: String { get }
 
     func isRunning() -> Bool
+    /// Must be O(1) and safe to call from any thread (including background HID / CGEventTap queues).
     func isFrontmost() -> Bool
     @discardableResult func activateIfNeeded() -> Bool
     func mainWindowFrame() -> CGRect?

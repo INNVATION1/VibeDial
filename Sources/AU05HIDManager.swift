@@ -2,13 +2,44 @@ import Foundation
 import IOKit
 import IOKit.hid
 
-final class AU05HIDManager {
+struct AU05DeviceConfig: Codable, Equatable {
+    var enabled: Bool
+    var keepMicEnabled: Bool
+
+    init(enabled: Bool = true, keepMicEnabled: Bool = true) {
+        self.enabled = enabled
+        self.keepMicEnabled = keepMicEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        keepMicEnabled = try c.decodeIfPresent(Bool.self, forKey: .keepMicEnabled) ?? true
+    }
+
+    static let `default` = AU05DeviceConfig()
+}
+
+final class AU05HIDManager: HardwareProvider {
+    let id = "au05"
+    let displayName = "Ulanzi AU05 Vibe Key"
+    let shortName = "AU05"
+    let disconnectedHint = "未检测到 AU05 接收器"
+    let settingsToggles: [DeviceToggleDescriptor] = [
+        DeviceToggleDescriptor(
+            key: "keepMicEnabled",
+            title: "连接 AU05 时自动保持机身麦克风开启（不改系统默认输入）",
+            defaultValue: true
+        )
+    ]
+
     private let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
     private var vendorDevice: IOHIDDevice?
     private let inputBufferSize = 64
     private let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
     private var decoder = AU05EventDecoder()
     private var started = false
+    private(set) var enabled = true
 
     private var timer: Timer?
     private var lastOnlineQuery = Date.distantPast
@@ -28,13 +59,90 @@ final class AU05HIDManager {
 
     var wantMicEnabled: Bool = true
 
-    var onStateChange: (() -> Void)?
-    var onKeyEvent: ((AU05KeyEvent) -> Void)?
+    var onEvent: ((HardwareEvent) -> Void)?
+    var onStateChange: ((HardwareStatusSnapshot) -> Void)?
     var onLog: ((String) -> Void)?
+    var isTargetIDEFrontmost: (() -> Bool)?
 
     deinit {
         stop()
         inputBuffer.deallocate()
+    }
+
+    var statusSnapshot: HardwareStatusSnapshot {
+        let state: HardwareState
+        if !enabled {
+            state = .disabled
+        } else if let err = lastError {
+            state = .error(err)
+        } else if !dongleConnected {
+            state = .disconnected
+        } else if paused {
+            state = .standby(hint: "已暂停")
+        } else if !deviceOnline {
+            state = .standby(hint: "按任意键或转滚轮即唤醒")
+        } else if sessionActive {
+            state = .active
+        } else {
+            state = .connecting
+        }
+        return HardwareStatusSnapshot(
+            id: id,
+            displayName: displayName,
+            shortName: shortName,
+            state: state,
+            matchedProductName: "Ulanzi AU05",
+            battery: battery,
+            firmwareVersion: firmwareVersion,
+            lastActivityAt: lastActivity,
+            disconnectedHint: disconnectedHint,
+            settingsToggles: settingsToggles
+        )
+    }
+
+    func defaultConfigJSON() -> JSONValue {
+        JSONValue.fromEncodable(AU05DeviceConfig.default) ?? .object([
+            "enabled": .bool(true),
+            "keepMicEnabled": .bool(true),
+        ])
+    }
+
+    func applyDeviceConfig(_ raw: JSONValue?) throws {
+        let cfg: AU05DeviceConfig
+        if let raw, raw != .null {
+            cfg = try raw.decode(AU05DeviceConfig.self)
+        } else {
+            cfg = .default
+        }
+
+        let wasEnabled = enabled
+        enabled = cfg.enabled
+        let micChanged = (wantMicEnabled != cfg.keepMicEnabled)
+        wantMicEnabled = cfg.keepMicEnabled
+
+        if !cfg.enabled && wasEnabled {
+            onLog?("Disabled via config; releasing host control")
+            stopPollTimer()
+            endSession(sendOffline: true)
+            deviceOnline = false
+            notifyStateChange()
+            return
+        }
+
+        if cfg.enabled && !wasEnabled {
+            onLog?("Enabled via config; probing AU05")
+            lastOnlineQuery = .distantPast
+            lastBatteryQuery = .distantPast
+            if started {
+                startPollTimerIfNeeded()
+                tick()
+            }
+            notifyStateChange()
+        }
+
+        if cfg.enabled && micChanged {
+            applyMicEnable(cfg.keepMicEnabled)
+        }
     }
 
     func start() {
@@ -69,17 +177,15 @@ final class AU05HIDManager {
             onLog?("HID Manager started for AU05 (0xFFF1:0x00DD / 0xFFFC)")
         }
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.tick()
+        if enabled {
+            startPollTimerIfNeeded()
         }
-        RunLoop.main.add(timer!, forMode: .common)
     }
 
     func stop() {
         guard started || vendorDevice != nil else { return }
         started = false
-        timer?.invalidate()
-        timer = nil
+        stopPollTimer()
         endSession(sendOffline: true)
         if let dev = vendorDevice {
             IOHIDDeviceRegisterInputReportCallback(dev, inputBuffer, inputBufferSize, nil, nil)
@@ -92,7 +198,7 @@ final class AU05HIDManager {
         dongleConnected = false
         deviceOnline = false
         sessionActive = false
-        onStateChange?()
+        notifyStateChange()
     }
 
     func setPaused(_ flag: Bool) {
@@ -106,14 +212,14 @@ final class AU05HIDManager {
             lastOnlineQuery = .distantPast
             lastActivity = Date()
         }
-        onStateChange?()
+        notifyStateChange()
     }
 
     func handleWillSleep() {
         sleeping = true
         onLog?("System sleeping; releasing host control")
         endSession(sendOffline: true)
-        onStateChange?()
+        notifyStateChange()
     }
 
     func handleDidWake() {
@@ -121,28 +227,78 @@ final class AU05HIDManager {
         lastOnlineQuery = .distantPast
         lastActivity = Date()
         onLog?("System woke; probing AU05")
-        onStateChange?()
+        notifyStateChange()
+    }
+
+    func setVoiceRecordingFeedback(_ active: Bool) {
+        guard enabled, dongleConnected, deviceOnline else { return }
+        if active && wantMicEnabled {
+            _ = sendPayload(AU05Protocol.setMicEnable(true))
+        }
+        setMicFlick(active)
     }
 
     func setMicFlick(_ on: Bool) {
-        guard dongleConnected, deviceOnline else { return }
+        guard enabled, dongleConnected, deviceOnline else { return }
         _ = sendPayload(AU05Protocol.setMicUiFlick(on))
     }
 
     func applyMicEnable(_ on: Bool) {
         wantMicEnabled = on
-        guard dongleConnected, deviceOnline else { return }
+        guard enabled, dongleConnected, deviceOnline else { return }
         _ = sendPayload(AU05Protocol.setMicEnable(on))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            _ = self?.sendPayload(AU05Protocol.queryMicEnable)
+            guard let self, self.enabled, self.sessionActive else { return }
+            _ = self.sendPayload(AU05Protocol.queryMicEnable)
         }
     }
 
     func forceProbe() {
+        guard enabled else { return }
         lastOnlineQuery = .distantPast
         lastBatteryQuery = .distantPast
         lastActivity = Date()
         tick()
+    }
+
+    private func startPollTimerIfNeeded() {
+        guard timer == nil else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func stopPollTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func notifyStateChange() {
+        onStateChange?(statusSnapshot)
+    }
+
+    private func emitHardwareEvent(_ ev: AU05KeyEvent) {
+        switch ev.slot {
+        case 0:
+            let key = ScopedButtonKey(providerID: id, channelID: "slot0")
+            onEvent?(.profileButton(key: key, slot: .mic, isMenuConfirm: false, down: ev.down))
+        case 1:
+            let key = ScopedButtonKey(providerID: id, channelID: "slot1")
+            onEvent?(.profileButton(key: key, slot: .confirm, isMenuConfirm: false, down: ev.down))
+        case 2:
+            let key = ScopedButtonKey(providerID: id, channelID: "slot2")
+            onEvent?(.profileButton(key: key, slot: .secondary, isMenuConfirm: false, down: ev.down))
+        case 3:
+            onEvent?(.dialPress(providerID: id, down: ev.down))
+        case 4:
+            if ev.down { onEvent?(.rotaryStep(+1)) }
+        case 5:
+            if ev.down { onEvent?(.rotaryStep(-1)) }
+        default:
+            break
+        }
     }
 
     private func handleAttach(_ device: IOHIDDevice) {
@@ -151,7 +307,7 @@ final class AU05HIDManager {
         if rc != kIOReturnSuccess {
             lastError = String(format: "无法打开 AU05 厂商通道 (0x%08X)", UInt32(bitPattern: rc))
             onLog?(lastError!)
-            onStateChange?()
+            notifyStateChange()
             return
         }
         vendorDevice = device
@@ -175,9 +331,11 @@ final class AU05HIDManager {
         lastOnlineQuery = .distantPast
         lastBatteryQuery = .distantPast
         lastActivity = Date()
-        onStateChange?()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.tick()
+        notifyStateChange()
+        if enabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.tick()
+            }
         }
     }
 
@@ -192,11 +350,11 @@ final class AU05HIDManager {
         deviceOnline = false
         battery = nil
         onLog?("AU05 USB dongle detached")
-        onStateChange?()
+        notifyStateChange()
     }
 
     private func handleInputReport(reportID: UInt32, bytes: [UInt8]) {
-        guard !paused, !sleeping else { return }
+        guard enabled, !paused, !sleeping else { return }
         guard reportID == UInt32(AU05Protocol.reportID) else { return }
         guard let d = AU05Protocol.decodeReport(bytes) else { return }
 
@@ -205,7 +363,7 @@ final class AU05HIDManager {
             let changed = (online != deviceOnline)
             deviceOnline = online
             if online {
-                if !sessionActive && !paused && !sleeping {
+                if !sessionActive {
                     onLog?("AU05 handheld online -> starting vendor hook session")
                     beginSession()
                 }
@@ -215,7 +373,7 @@ final class AU05HIDManager {
                     endSession(sendOffline: false)
                 }
             }
-            if changed { onStateChange?() }
+            if changed { notifyStateChange() }
             return
         }
 
@@ -224,28 +382,28 @@ final class AU05HIDManager {
         if (cmd == 0x01 || cmd == 0x0B) && !deviceOnline {
             deviceOnline = true
             onLog?("AU05 handheld woke via notice (cmd=0x\(String(format: "%02x", cmd)))")
-            if !sessionActive && !paused && !sleeping {
+            if !sessionActive {
                 beginSession()
             }
-            onStateChange?()
+            notifyStateChange()
         }
 
         if let bat = AU05Protocol.parseBattery(d) {
             battery = bat
-            onStateChange?()
+            notifyStateChange()
             return
         }
 
         if let mic = AU05Protocol.parseMicEnable(d) {
             micEnabled = mic
             onLog?("AU05 mic_enable readback: \(mic)")
-            onStateChange?()
+            notifyStateChange()
             return
         }
 
         if let ver = AU05Protocol.parseVersion(d) {
             firmwareVersion = ver
-            onStateChange?()
+            notifyStateChange()
             return
         }
 
@@ -253,18 +411,18 @@ final class AU05HIDManager {
         let events = decoder.consume(d)
         if !events.isEmpty {
             lastActivity = Date()
-            if !sessionActive && !paused && !sleeping {
+            if !sessionActive {
                 sessionActive = true
-                onStateChange?()
+                notifyStateChange()
             }
             for ev in events {
-                onKeyEvent?(ev)
+                emitHardwareEvent(ev)
             }
         }
     }
 
     private func beginSession() {
-        guard dongleConnected, !paused, !sleeping else { return }
+        guard enabled, dongleConnected, !paused, !sleeping else { return }
         lastActivity = Date()
         sessionActive = true
         lastHeartbeat = Date()
@@ -286,20 +444,20 @@ final class AU05HIDManager {
             if self.wantMicEnabled {
                 _ = self.sendPayload(AU05Protocol.setMicEnable(true))
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                    _ = self?.sendPayload(AU05Protocol.queryMicEnable)
+                    guard let self, self.sessionActive else { return }
+                    _ = self.sendPayload(AU05Protocol.queryMicEnable)
                 }
             } else {
                 _ = self.sendPayload(AU05Protocol.queryMicEnable)
             }
         }
-        onStateChange?()
+        notifyStateChange()
     }
 
     private func endSession(sendOffline: Bool) {
-        let releases = decoder.reset()
-        for rel in releases {
-            onKeyEvent?(rel)
-        }
+        // Clear internal button latch set; `HardwareHub` emits an explicit cancellation to `VibeDialController`
+        // rather than synthetic `down: false` releases so disconnect/sleep never misfires short actions.
+        _ = decoder.reset()
         if sendOffline && dongleConnected {
             _ = sendPayload(AU05Protocol.setMicUiFlick(false))
             _ = sendPayload(AU05Protocol.hooksMode(false))
@@ -309,12 +467,8 @@ final class AU05HIDManager {
     }
 
     private func tick() {
-        guard dongleConnected, !sleeping else { return }
+        guard enabled, dongleConnected, !sleeping, !paused else { return }
         let now = Date()
-
-        if paused {
-            return
-        }
 
         // Poll dongle online status every 1s when asleep/offline (USB dongle only, zero handheld radio draw), or every 6s while active
         let onlineInterval: TimeInterval = deviceOnline ? 6.0 : 1.0
@@ -325,7 +479,6 @@ final class AU05HIDManager {
 
         guard deviceOnline else { return }
 
-        // Keepalive heartbeat every 1s while session active
         if sessionActive {
             if now.timeIntervalSince(lastHeartbeat) >= 1.0 {
                 lastHeartbeat = now
@@ -333,7 +486,7 @@ final class AU05HIDManager {
                 if rc != kIOReturnSuccess {
                     onLog?(String(format: "Heartbeat failed (0x%08X)", UInt32(bitPattern: rc)))
                     endSession(sendOffline: false)
-                    onStateChange?()
+                    notifyStateChange()
                     return
                 }
             }

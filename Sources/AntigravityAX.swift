@@ -13,6 +13,34 @@ final class AntigravityAX: IDEAdapter {
 
     private let eventSource = CGEventSource(stateID: .hidSystemState)
     private var lastManualAXPid: pid_t = 0
+    private let frontmostLock = NSLock()
+    private var cachedFrontmostBundleID: String?
+    private var workspaceObserver: NSObjectProtocol?
+
+    init() {
+        cachedFrontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            self?.updateCachedFrontmost(bid)
+        }
+    }
+
+    deinit {
+        if let obs = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    private func updateCachedFrontmost(_ bundleID: String?) {
+        frontmostLock.lock()
+        cachedFrontmostBundleID = bundleID
+        frontmostLock.unlock()
+    }
 
     func runningApp() -> NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.defaultBundleID).first
@@ -22,8 +50,18 @@ final class AntigravityAX: IDEAdapter {
         runningApp() != nil
     }
 
+    /// Thread-safe O(1) check backed by `NSWorkspace.didActivateApplicationNotification` so background
+    /// HID and `CGEventTap` threads can safely query frontmost status without touching AppKit.
     func isFrontmost() -> Bool {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.defaultBundleID
+        if Thread.isMainThread {
+            let live = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            updateCachedFrontmost(live)
+            return live == Self.defaultBundleID
+        }
+        frontmostLock.lock()
+        let cached = cachedFrontmostBundleID
+        frontmostLock.unlock()
+        return cached == Self.defaultBundleID
     }
 
     @discardableResult
@@ -639,6 +677,8 @@ final class AntigravityAX: IDEAdapter {
               let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else { return }
         down.flags = flags
         up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: VibeDialSyntheticEvent.userDataTag)
+        up.setIntegerValueField(.eventSourceUserData, value: VibeDialSyntheticEvent.userDataTag)
         down.post(tap: .cghidEventTap)
         usleep(4_000)
         up.post(tap: .cghidEventTap)
@@ -655,6 +695,7 @@ final class AntigravityAX: IDEAdapter {
             wheel3: 0
         ) else { return }
         ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        ev.setIntegerValueField(.eventSourceUserData, value: VibeDialSyntheticEvent.userDataTag)
         ev.post(tap: .cghidEventTap)
     }
 

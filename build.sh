@@ -51,12 +51,16 @@ swiftc -O \
     -framework ApplicationServices \
     -framework Carbon \
     -framework ServiceManagement \
-    "$ROOT/Sources/TEAProtocol.swift" \
     "$ROOT/Sources/Config.swift" \
+    "$ROOT/Sources/HardwareProvider.swift" \
+    "$ROOT/Sources/TEAProtocol.swift" \
     "$ROOT/Sources/AU05HIDManager.swift" \
     "$ROOT/Sources/IDEAdapter.swift" \
     "$ROOT/Sources/AntigravityAX.swift" \
     "$ROOT/Sources/HUDOverlay.swift" \
+    "$ROOT/Sources/VoiceDictationCoordinator.swift" \
+    "$ROOT/Sources/HistoryScrollEngine.swift" \
+    "$ROOT/Sources/SpatialMenuNavigator.swift" \
     "$ROOT/Sources/Controller.swift" \
     "$ROOT/Sources/OnboardingWindow.swift" \
     "$ROOT/Sources/SettingsWindow.swift" \
