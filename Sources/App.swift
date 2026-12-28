@@ -429,6 +429,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @main
 struct VibeDialMain {
     static func main() {
+        if CommandLine.arguments.contains("--dump-hid")
+            || ProcessInfo.processInfo.environment["VIBEDIAL_HID_DEBUG"] == "1" {
+            HIDDebugDumper.runNeverReturning()
+        }
+
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.setActivationPolicy(.accessory)

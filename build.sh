@@ -53,6 +53,7 @@ swiftc -O \
     -framework ServiceManagement \
     "$ROOT/Sources/Config.swift" \
     "$ROOT/Sources/HardwareProvider.swift" \
+    "$ROOT/Sources/HIDDebugDumper.swift" \
     "$ROOT/Sources/TEAProtocol.swift" \
     "$ROOT/Sources/AU05HIDManager.swift" \
     "$ROOT/Sources/IDEAdapter.swift" \
